@@ -26,6 +26,14 @@ def fraction(name: str, value: float) -> None:
         raise ValueError(f"{name} must be in (0, 1], got {value!r}")
 
 
+def boolean(name: str, value: object) -> bool:
+    """Accept JSON booleans only; strings such as 'false' must not become truthy."""
+
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be a boolean")
+    return value
+
+
 def dtype_bytes(name: str) -> float:
     try:
         return DTYPE_BYTES[name.lower()]

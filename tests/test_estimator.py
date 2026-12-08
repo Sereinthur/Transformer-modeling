@@ -55,10 +55,10 @@ class EstimatorTests(unittest.TestCase):
         result = estimate(Config.from_dict(parallel(example(), pp=2)), False)
         decode = result["performance"]["decode"]
         interval = decode["device_inter_token_interval"]
-        self.assertEqual(interval["steady_state_seconds"], interval["mean_seconds"])
-        self.assertGreaterEqual(
-            interval["pipeline_service_interval_seconds"], interval["steady_state_seconds"]
-        )
+        self.assertEqual(interval["request_average_seconds"], interval["mean_seconds"])
+        self.assertGreater(interval["pipeline_service_interval_seconds"], 0)
+        self.assertLessEqual(
+            interval["pipeline_service_interval_seconds"], interval["request_average_seconds"])
 
     def test_output_length_one_has_no_decode(self):
         data = example()
@@ -85,7 +85,7 @@ class EstimatorTests(unittest.TestCase):
         result = estimate(Config.from_dict(data), False)
         self.assertFalse(result["validity"]["performance_complete"])
         self.assertEqual(result["model"]["parameters"], 5_803_037_248)
-        self.assertGreater(result["performance"]["known_latency_lower_bound_seconds"], 0)
+        self.assertGreater(result["performance"]["modeled_proxy_latency_seconds"], 0)
 
     def test_unknown_operator_and_wrong_slot_are_rejected(self):
         unknown = example()

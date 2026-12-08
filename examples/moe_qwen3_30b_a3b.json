@@ -3,12 +3,13 @@
   "schema_version": 3,
   "preset_id": "qwen3-30b-a3b",
   "hardware": {
-    "name": "example_100t_80g_accelerator",
+    "name": "NVIDIA_B200_HGX",
+    "profile_id": "nvidia-b200-hgx-180gb",
     "device_count": 1,
-    "compute": {"throughput": {"bf16_dense_ops_per_second": 100000000000000}, "matrix_tile": {"m": 16, "n": 16, "k": 16}},
-    "device_memory": {"type": "HBM", "capacity_bytes": 85899345920, "peak_bandwidth_bytes_per_second": 2000000000000, "reserved_capacity_bytes": 1073741824},
+    "compute": {"throughput": {"fp16_dense_ops_per_second": 2250000000000000, "bf16_dense_ops_per_second": 2250000000000000, "fp8_dense_ops_per_second": 4500000000000000, "mxfp8_dense_ops_per_second": 4500000000000000, "mxfp4_dense_ops_per_second": 9000000000000000}, "matrix_tile": {"m": 16, "n": 16, "k": 32}},
+    "device_memory": {"type": "HBM3e", "capacity_bytes": 193273528320, "peak_bandwidth_bytes_per_second": 7700000000000, "reserved_capacity_bytes": 21474836480},
     "runtime": {"kernel_launch_latency_seconds": 5e-06},
-    "interconnect": {"topology": "ring", "effective_channel_bandwidth_bytes_per_second": 100000000000, "collective_step_latency_seconds": 2e-06}
+    "interconnect": {"topology": "ring", "effective_channel_bandwidth_bytes_per_second": 900000000000, "collective_step_latency_seconds": 2e-06}
   },
   "serving": {"batch_size": 1, "prompt_length": {"distribution": "fixed", "value": 2048}, "output_length": {"distribution": "fixed", "value": 128}, "max_sequence_length": 40960},
   "execution": {

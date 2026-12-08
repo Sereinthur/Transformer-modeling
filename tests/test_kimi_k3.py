@@ -12,7 +12,8 @@ def k3_data(tp=1, ep=1, pp=1):
     data["model"] = get_preset("kimi-k3-official")["model"]
     data["hardware"]["compute"]["throughput"] = {
         "bf16_dense_ops_per_second": 1e15,
-        "mxfp4_mxfp8_ops_per_second": 2e15,
+        "mxfp8_dense_ops_per_second": 2e15,
+        "mxfp4_dense_ops_per_second": 4e15,
     }
     return parallel(data, tp=tp, ep=ep, pp=pp)
 
@@ -22,6 +23,21 @@ def op(layer, type_id):
 
 
 class KimiK3Tests(unittest.TestCase):
+    def test_prefix_cache_metadata_is_counted_in_capacity(self):
+        data = example("kimi_k3_base_tp64")
+        base = estimate(Config.from_dict(data), False)
+        data["serving"]["prefix_cache"].update({
+            "kda_cached_prefix_tokens": 8192,
+            "mla_average_matched_tokens": 8192,
+            "block_tokens": 16,
+            "metadata_bytes_per_block": 1024,
+        })
+        changed = estimate(Config.from_dict(data), False)
+        base_stage = base["capacity"]["per_stage"][0]
+        changed_stage = changed["capacity"]["per_stage"][0]
+        self.assertGreater(changed_stage["persistent_state_bytes"], base_stage["persistent_state_bytes"])
+        self.assertIn("prefix_cache_metadata_bytes", changed_stage["states_by_operator"])
+
     def test_removed_draft_id_has_actionable_error(self):
         with self.assertRaisesRegex(ValueError, "use kimi-k3-official"):
             get_preset("kimi-k3-draft")
@@ -35,7 +51,7 @@ class KimiK3Tests(unittest.TestCase):
         self.assertTrue(all(op(layer, "moe").type == "moe" for layer in layers[1:]))
         result = estimate(config, False)
         mix = result["model"]["operator_mix"]
-        self.assertEqual({key: mix[key] for key in ("kda", "gated_mla", "gated_ffn", "moe", "attnres")}, {"kda": 69, "gated_mla": 24, "gated_ffn": 1, "moe": 92, "attnres": 93})
+        self.assertEqual({key: mix[key] for key in ("kda", "gated_mla", "gated_ffn", "moe", "attnres")}, {"kda": 69, "gated_mla": 24, "gated_ffn": 1, "moe": 92, "attnres": 186})
         self.assertEqual(result["model"]["special_operator_estimation"]["attnres"]["formula_confidence"], "approximate")
 
     def test_attnres_is_an_ordered_operator_and_drives_pp_payload(self):
@@ -47,7 +63,7 @@ class KimiK3Tests(unittest.TestCase):
         self.assertEqual(op(config.model.expanded_layers()[0], "attnres").get("block_size"), 12)
         result = estimate(config, True)
         ordered = phase_operators(result["performance"]["prefill"])
-        self.assertEqual(ordered[1]["type"], "attnres")  # embedding then the first layer's AttnRes
+        self.assertEqual(ordered[1]["type"], "rms_norm")
         self.assertEqual(sum(item["occurrences"] for item in ordered if item["type"] == "attnres"), 186)
         stage = result["capacity"]["per_stage"][0]
         self.assertEqual(stage["pipeline_state_width_elements"], config.model.state_width_after_layer(47))

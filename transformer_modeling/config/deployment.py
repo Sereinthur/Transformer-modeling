@@ -71,6 +71,11 @@ class DeploymentSpec:
         if not 0 <= spec.overlap_rho <= 1:
             raise ValueError("deployment.transfer.overlap_rho must be in [0, 1]")
         if spec.mode == "disaggregated":
+            if spec.prefill_replicas != 1 or spec.decode_replicas != 1:
+                raise ValueError(
+                    "deployment replicas greater than one are not modeled; "
+                    "estimate each replica pool separately"
+                )
             if spec.transfer_bandwidth_bytes_per_second is None:
                 raise ValueError("PD分离时必须填写deployment.transfer有效带宽")
             positive(
@@ -78,4 +83,3 @@ class DeploymentSpec:
                 spec.transfer_bandwidth_bytes_per_second,
             )
         return spec
-

@@ -104,6 +104,45 @@ class DeepSeekV4Tests(unittest.TestCase):
         fp4 = estimate(Config.from_dict(v4_data("pro")), False)["capacity"]["per_stage"][0]["weights_bytes"]
         self.assertGreater(fp8, fp4)
 
+    def test_hca_reads_all_visible_compressed_entries(self):
+        data = v4_data("pro", tp=1, ep=1)
+        data["serving"]["prompt_length"] = {"distribution": "fixed", "value": 1_048_576}
+        data["serving"]["max_sequence_length"] = 1_050_000
+        baseline = estimate(Config.from_dict(data), True)
+        changed = copy.deepcopy(data)
+        for operator in mutable_ops(changed["model"], "hca_attention"):
+            operator["selected_entries"] = 1
+        reduced = estimate(Config.from_dict(changed), True)
+
+        def hca_attention_ops(result):
+            operator = next(item for item in phase_operators(result["performance"]["prefill"])
+                            if item["type"] == "hca_attention")
+            return next(item["ops"]["executed"] for item in operator["suboperators"]
+                        if item["name"] == "layers.csa_attention")
+
+        self.assertEqual(hca_attention_ops(baseline), hca_attention_ops(reduced))
+
+    def test_csa_overlap_keeps_final_cache_width_and_adds_state(self):
+        baseline_data = v4_data("pro", tp=1, ep=1)
+        changed = copy.deepcopy(baseline_data)
+        mutable_ops(changed["model"], "csa_attention")[0]["compress_overlap"] = 1
+        baseline = estimate(Config.from_dict(baseline_data), True)
+        reduced = estimate(Config.from_dict(changed), True)
+
+        def csa_capacity(result):
+            operator = next(item for item in phase_operators(result["performance"]["prefill"])
+                            if item["type"] == "csa_attention")
+            return operator["capacity"]
+
+        self.assertEqual(
+            csa_capacity(baseline)["state_breakdown"]["compressed_kv_cache_bytes"],
+            csa_capacity(reduced)["state_breakdown"]["compressed_kv_cache_bytes"],
+        )
+        self.assertGreater(
+            csa_capacity(baseline)["memory_items"][0]["bytes"],
+            csa_capacity(reduced)["memory_items"][0]["bytes"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

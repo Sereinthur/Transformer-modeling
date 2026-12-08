@@ -85,6 +85,14 @@ def _operator_result(config, estimate: OperatorEstimate, phase: str) -> dict[str
             "persistent_state_bytes": estimate.persistent_state_bytes,
             "state_breakdown": estimate.state_breakdown,
             "temporary_bytes": estimate.temporary_bytes,
+            "memory_items": [
+                {
+                    "name": item.name, "bytes": item.bytes,
+                    "category": item.category, "scope": item.scope,
+                    "share_key": item.share_key, "overlap_group": item.overlap_group,
+                }
+                for item in estimate.memory_items
+            ],
         },
         "work": {
             "logical_ops": logical_ops, "executed_ops": executed_ops,
@@ -113,10 +121,14 @@ def summarize_stage(config, layers, phase: str, batch_size: int,
     results = [_operator_result(config, item, phase) for item in estimates]
     latency = sum(item["time_seconds"]["estimated"] for item in results)
     known = all(item["performance_complete"] for item in results)
+    resource_candidates = {"compute": 0.0, "memory": 0.0, "launch": 0.0}
+    for operator in results:
+        for item in operator["suboperators"]:
+            for resource in resource_candidates:
+                resource_candidates[resource] += item["time_seconds"][resource]
     summary = {
         "latency_seconds": latency,
         "modeled_proxy_latency_seconds": latency,
-        "known_latency_lower_bound_seconds": latency,
         "performance_complete": known,
         "ops": {
             "logical": sum(item["work"]["logical_ops"] for item in results),
@@ -126,6 +138,9 @@ def summarize_stage(config, layers, phase: str, batch_size: int,
         "communication_seconds": sum(
             item["time_seconds"]["communication"] for item in results
         ),
+        # Candidate times are additive resource demands before Roofline and
+        # collective-overlap composition, not independent wall-clock slices.
+        "resource_candidate_seconds": resource_candidates,
     }
     if details:
         summary["operators"] = results
@@ -196,6 +211,19 @@ def balanced_layer_partition(config, layers) -> list[list[object]]:
     return partitions
 
 
+def _active_ep_ranks(config, rows: int) -> int:
+    """Use the same token-to-expert assignment count as the MoE cost model."""
+
+    if config.parallelism.expert_parallel == 1:
+        return 1
+    assignments = 0
+    for layer in config.model.expanded_layers():
+        for spec in layer.main_operators:
+            if spec.type == "moe":
+                assignments = max(assignments, rows * int(spec.get("experts_per_token", 1)))
+    return min(config.parallelism.expert_parallel, assignments)
+
+
 def summarize_parallel_phase(config, phase: str, attention_length: int,
                              details: bool = True,
                              stages: list[list[object]] | None = None) -> dict[str, Any]:
@@ -204,7 +232,7 @@ def summarize_parallel_phase(config, phase: str, attention_length: int,
     microbatches = config.parallelism.pipeline_microbatches
     micro_batch = config.serving.batch_size // microbatches
     token_length = config.serving.prompt_length if phase == "prefill" else 1
-    active_ep = min(config.parallelism.expert_parallel, micro_batch * token_length)
+    active_ep = _active_ep_ranks(config, micro_batch * token_length)
     stage_results = []
     layer_start = 0
     for index, stage_layers in enumerate(stages):
@@ -232,11 +260,19 @@ def summarize_parallel_phase(config, phase: str, attention_length: int,
     )
     latency = schedule["makespan_seconds"]
     traffic = microbatches * sum(stage["hbm_payload_bytes"] for stage in stage_results)
-    effective_hbm = OperatorCostModel(config).effective_memory_bandwidth
+    resource_candidates = {
+        resource: microbatches * sum(
+            stage["resource_candidate_seconds"][resource] for stage in stage_results
+        )
+        for resource in ("compute", "memory", "launch")
+    }
+    collective_seconds = microbatches * sum(
+        stage["communication_seconds"] for stage in stage_results
+    )
+    pipeline_transfer_seconds = sum(sends)
     return {
         "latency_seconds": latency,
         "modeled_proxy_latency_seconds": latency,
-        "known_latency_lower_bound_seconds": latency,
         "performance_complete": all(stage["performance_complete"] for stage in stage_results),
         "ops": {
             "logical": microbatches * sum(stage["ops"]["logical"] for stage in stage_results),
@@ -245,10 +281,21 @@ def summarize_parallel_phase(config, phase: str, attention_length: int,
         "hbm_payload_bytes": traffic,
         "hbm": {
             "payload_bytes": traffic,
-            "effective_bandwidth_bytes_per_second": effective_hbm,
-            "average_achieved_bandwidth_bytes_per_second": traffic / latency if latency else None,
+            "aggregate_payload_rate_bytes_per_second": traffic / latency if latency else None,
         },
-        "communication_seconds": microbatches * sum(stage["communication_seconds"] for stage in stage_results) + sum(sends),
+        "communication_seconds": collective_seconds + pipeline_transfer_seconds,
+        "resource_time_seconds": {
+            "compute_candidate": resource_candidates["compute"],
+            "memory_candidate": resource_candidates["memory"],
+            "launch_candidate": resource_candidates["launch"],
+            "collective": collective_seconds,
+            "pipeline_transfer": pipeline_transfer_seconds,
+            "wall_clock": latency,
+            "note": (
+                "compute/memory/launch 是算子候选时间；算子内按 Roofline 重叠，"
+                "collective 按 TP/EP 重叠，PP 按流水调度组合，不能直接相加为 TTFT。"
+            ),
+        },
         "active_ep_ranks": active_ep,
         "ep_utilization": active_ep / config.parallelism.expert_parallel,
         "pipeline_schedule": schedule,

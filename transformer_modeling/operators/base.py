@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from math import ceil
 from typing import TYPE_CHECKING, Any
 
-from ..config.common import dtype_bytes
+from ..config.common import boolean, dtype_bytes
 from ..core.work_item import WorkItem, _gemm
 
 if TYPE_CHECKING:
@@ -21,6 +21,23 @@ class CommunicationRequest:
     group: str
     payload_bytes: float
     occurrences: int
+
+
+@dataclass(frozen=True)
+class MemoryItem:
+    """A physical allocation declaration consumed by the shared capacity estimator.
+
+    Operators describe allocations; they do not decide whether allocations from
+    other operators are shared or concurrent. ``share_key`` deduplicates one
+    allocation and ``overlap_group`` makes temporary allocations peak together.
+    """
+
+    name: str
+    bytes: int
+    category: str  # sequence_state | request_workspace | runtime_reservation
+    scope: str = "per_layer"
+    share_key: str | None = None
+    overlap_group: str | None = None
 
 
 @dataclass
@@ -43,6 +60,7 @@ class OperatorEstimate:
     performance_complete: bool = True
     # 空映射表示全部本地参数按模型权重精度计；否则按精度分桶（合计应等于local_parameters）。
     local_parameters_by_dtype: dict[str, int] = field(default_factory=dict)
+    memory_items: list[MemoryItem] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -105,6 +123,7 @@ class TransformerOperator:
             "persistent_state_bytes": estimate.persistent_state_bytes,
             "temporary_bytes": estimate.temporary_bytes,
             "breakdown": estimate.state_breakdown,
+            "memory_items": estimate.memory_items,
         }
 
     def prefill_cost(self, spec: "OperatorSpec", ctx: OperatorContext) -> OperatorEstimate:
@@ -143,6 +162,12 @@ def optional_int(spec: "OperatorSpec", name: str, default: int = 0) -> int:
     return result
 
 
+def bool_param(spec: "OperatorSpec", name: str, default: bool) -> bool:
+    """Read an optional operator boolean without Python truthiness coercion."""
+
+    return boolean(f"operator {spec.type}.{name}", spec.get(name, default))
+
+
 def effective_element_bytes(config: "Config", dtype: str) -> float:
     raw = {
         "mxfp4": 0.5, "int4": 0.5, "mxfp8": 1.0, "fp8": 1.0,
@@ -162,6 +187,22 @@ def blocked_bytes(config: "Config", elements: int, dtype: str) -> int:
     return ceil(elements / quant.block_size) * ceil(
         quant.block_size * raw + quant.scale_bytes
     )
+
+
+def storage_bytes(elements: int, layout: str, plain_dtype: str = "bf16") -> int:
+    """Physical storage for a logical element stream.
+
+    Layout names encode storage, not model semantics, so Index-K, KV, and any
+    future tensor can use the same byte calculator.
+    """
+
+    if layout == "plain":
+        return ceil(elements * {"bf16": 2, "fp16": 2, "fp32": 4, "fp8": 1}[plain_dtype])
+    if layout == "fp8_scale_per_128":
+        return ceil(elements / 128) * 132
+    if layout == "mxfp4_scale_per_32":
+        return ceil(elements / 32) * 20
+    raise ValueError(f"unknown tensor storage layout: {layout}")
 
 
 def local_kv_heads(kv_heads: int, tp: int) -> int:

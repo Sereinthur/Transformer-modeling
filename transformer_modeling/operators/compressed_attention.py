@@ -7,19 +7,22 @@ from math import ceil
 from ..core.work_item import WorkItem
 from ..parallel.tensor import require_divisible, tp_all_reduce_hidden
 from .base import (
-    OperatorEstimate, TransformerOperator, blocked_bytes, effective_element_bytes,
+    MemoryItem, OperatorEstimate, TransformerOperator, blocked_bytes, bool_param, effective_element_bytes,
     gemm, int_param, local_kv_heads, optional_int, paged_kv_tokens,
     resolve_kv_cache_dtype, resolve_weight_dtype, windowed_tokens,
 )
+from .cache_layout import formatted_cache_bytes, mixed_cache_bytes
+from .runtime_profiles import (
+    enabled as runtime_enabled, missing_runtime_bound, vllm_dsv4,
+    vllm_dsv4_flashmla_workspace,
+)
 
 SELECTORS = {"indexer", "uniform"}
-
-
 class CompressedAttentionOperator(TransformerOperator):
     """Compressor把每m个token压成一个entry，再按Indexer或等距采样选k个entry。"""
 
     type_id, chinese_name, slot = "compressed_attention", "压缩注意力", "attention"
-    implementations = {"default", "compressed_kv"}
+    implementations = {"default", "compressed_kv", "vllm_dsv4_flashmla", "vllm_dsv4_flashinfer"}
     defaults: dict[str, object] = {
         "kv_heads": 1, "compress_ratio": 4, "compress_overlap": 2,
         "selected_entries": 1024, "sliding_window": 128, "selector": "indexer",
@@ -63,6 +66,20 @@ class CompressedAttentionOperator(TransformerOperator):
             for field in ("indexer_heads", "indexer_head_dim"):
                 if self._int(spec, field) <= 0:
                     raise ValueError(f"{self.type_id}.{field} must be greater than zero")
+        bool_param(spec, "shared_kv_projection", True)
+        bool_param(spec, "attention_sink", False)
+        if (optional_int(spec, "cache_nope_dim") or optional_int(spec, "cache_rope_dim")) and (
+            optional_int(spec, "cache_nope_dim") + optional_int(spec, "cache_rope_dim") != dim
+        ):
+            raise ValueError(f"{self.type_id} cache_nope_dim + cache_rope_dim must equal head_dim")
+        for field in ("cache_nope_dtype", "cache_rope_dtype"):
+            value = spec.get(field)
+            if value not in {None, ""}:
+                effective_element_bytes(config, str(value).lower())
+        for field in ("indexer_cache_format", "cache_nope_format"):
+            layout = str(spec.get(field, "")).lower()
+            if layout and layout not in {"plain", "fp8_scale_per_128", "mxfp4_scale_per_32"}:
+                raise ValueError(f"{self.type_id}.{field} is invalid")
         resolve_weight_dtype(config, spec)
         resolve_kv_cache_dtype(config, spec)
 
@@ -75,15 +92,17 @@ class CompressedAttentionOperator(TransformerOperator):
         rope_dim = self._int(spec, "qk_rope_head_dim")
         qr, orank = optional_int(spec, "q_lora_rank"), optional_int(spec, "o_lora_rank")
         groups = int(spec.get("o_groups", 1))
-        shared_kv = bool(spec.get("shared_kv_projection", True))
-        attention_sink = bool(spec.get("attention_sink", False))
+        shared_kv = bool_param(spec, "shared_kv_projection", True)
+        attention_sink = bool_param(spec, "attention_sink", False)
         selector = self._selector(spec)
         idx_heads, idx_dim = self._int(spec, "indexer_heads"), self._int(spec, "indexer_head_dim")
         wdtype = resolve_weight_dtype(ctx.config, spec)
         kv_dtype = resolve_kv_cache_dtype(ctx.config, spec)
         local_qh, local_kvh = qh // ctx.tp, local_kv_heads(kvh, ctx.tp)
         q, kv, rows = local_qh * dim, local_kvh * dim, ctx.rows
-        entry, global_entry = overlap * kv, overlap * kvh * dim
+        # ``compress_overlap`` describes source/state overlap for C4A.  It
+        # does not widen the final compressed KV entry stored by attention.
+        entry, global_entry = kv, kvh * dim
         cache_components = 1 if shared_kv else 2
         ba = effective_element_bytes(ctx.config, model.activation_dtype)
         bkv = effective_element_bytes(ctx.config, kv_dtype)
@@ -138,11 +157,17 @@ class CompressedAttentionOperator(TransformerOperator):
             ))
         # 滑窗在压缩注意力里是叠加的局部分支，0表示不开这条分支（而非退化为全局）。
         visible_window = windowed_tokens(ctx.attention_length, window) if window else 0
-        attended = min(selected, entries_avg) + visible_window
+        # C4A is sparse via the Lightning Indexer. C128A/HCA has no selector:
+        # it attends every causally visible compressed entry plus its SWA path.
+        compressed_attended = (
+            min(selected, entries_avg) if selector == "indexer" else entries_avg
+        )
+        attended = compressed_attended + visible_window
         attn_ops = 4 * rows * q * attended * count
-        entries_read = ctx.batch_size * (
+        core_entries = entries_total if selector == "uniform" else (
             entries_total if ctx.phase == "prefill" else min(selected, entries_total)
         )
+        entries_read = ctx.batch_size * core_entries
         items.append(WorkItem(
             "layers.csa_attention", "attention", attn_ops,
             (2 * rows * q * ba + entries_read * cache_components * entry * bkv
@@ -200,42 +225,79 @@ class CompressedAttentionOperator(TransformerOperator):
             ctx.config.serving.prompt_length + ctx.config.serving.output_length - 1,
         )
         stored_entries = ceil(stored / ratio)
+        cache_bytes = lambda elements: mixed_cache_bytes(
+            ctx.config, elements, dim, optional_int(spec, "cache_nope_dim"),
+            optional_int(spec, "cache_rope_dim"),
+            str(spec.get("cache_nope_dtype", kv_dtype)).lower(),
+            str(spec.get("cache_rope_dtype", kv_dtype)).lower(),
+            str(spec.get("cache_nope_format", "")).lower(),
+        )
+
         state_breakdown = {
-            "compressed_kv_cache_bytes": blocked_bytes(
-                ctx.config,
-                ctx.batch_size * count * stored_entries * cache_components * entry,
-                kv_dtype,
+            "compressed_kv_cache_bytes": cache_bytes(
+                ctx.batch_size * count * stored_entries * cache_components * entry
             ),
-            "sliding_window_kv_cache_bytes": blocked_bytes(
-                ctx.config,
-                ctx.batch_size * count
-                * (windowed_tokens(stored, window) if window else 0)
-                * cache_components * kv,
-                kv_dtype,
+            "sliding_window_kv_cache_bytes": cache_bytes(
+                ctx.batch_size * count * (windowed_tokens(stored, window) if window else 0)
+                * cache_components * kv
             ),
         }
         if selector == "indexer":
-            state_breakdown["indexer_key_cache_bytes"] = blocked_bytes(
-                ctx.config, ctx.batch_size * count * stored_entries * idx_dim, kv_dtype
+            state_breakdown["indexer_key_cache_bytes"] = formatted_cache_bytes(
+                ctx.config, ctx.batch_size * count * stored_entries * idx_dim,
+                kv_dtype, str(spec.get("indexer_cache_format", "")).lower(),
             )
         state = sum(state_breakdown.values())
+        # The compressor retains source-window state independently from the
+        # final compressed KV cache. C4A's overlap requires two state vectors;
+        # C128A uses one. This is request sequence state, not model state.
+        # ``compress_overlap`` controls how many source windows the C4
+        # compressor must retain.  It is intentionally separate from entry.
+        coff = overlap if ratio == 4 else 1
+        compressor_window = coff * ratio
+        compressor_state = blocked_bytes(
+            ctx.config,
+            ctx.batch_size * count * compressor_window * 2 * coff * dim,
+            "fp32",
+        )
+        memory_items = [MemoryItem(
+            name="compressor_state_cache_bytes",
+            bytes=compressor_state,
+            category="sequence_state",
+        )]
+        if spec.implementation in {"vllm_dsv4_flashmla", "vllm_dsv4_flashinfer"}:
+            memory_items.extend(vllm_dsv4(
+                ctx, selected, selector == "indexer",
+                spec.implementation == "vllm_dsv4_flashinfer",
+            ))
+        if spec.implementation == "vllm_dsv4_flashmla":
+            memory_items.extend(vllm_dsv4_flashmla_workspace(
+                ctx, entries_total + visible_window, dim,
+            ))
         assumptions = [
             "Compressor与Indexer Key按每token摊销，不单独建模跨token的重复压缩。",
-            "Top-K命中数按当前可见entry的平均值取min(k, entries)。",
+            (
+                "CSA的Top-K命中数按当前可见entry的平均值取min(k, entries)。"
+                if selector == "indexer" else
+                "HCA无Lightning Indexer；核心注意力读取全部因果可见compressed entries。"
+            ),
             "位置等距采样与Top-K选择的成本按同一量级计。",
             "Indexer的Hadamard变换与低精度量化按等效GEMM近似。",
             "本地滑窗与压缩KV分支合并后执行稀疏Attention。",
             "K与V共享单个MQA cache向量；输出采用分组低秩投影。",
+            f"Compressor source/state overlap按coff={coff}的FP32 sequence state计，独立于compressed KV entry。",
         ]
+        if spec.implementation in {"vllm_dsv4_flashmla", "vllm_dsv4_flashinfer"}:
+            assumptions.extend(missing_runtime_bound(spec.implementation, ctx))
+            assumptions.append("vLLM DeepSeek-V4 shared top-k/eager scratch按per-device allocation计；不会按层数重复累计。")
         return OperatorEstimate(
             self.type_id, self.chinese_name, count, global_params, local_params,
             {f"{self.type_id}_parameters": local_params}, state, state_breakdown,
             ceil(max(rows * (q + 2 * entry) * ba, rows * h * ba)), items,
             tp_all_reduce_hidden(ctx, self.type_id), assumptions, "low",
             local_parameters_by_dtype={wdtype: local_params},
+            memory_items=memory_items,
         )
-
-
 class CSAOperator(CompressedAttentionOperator):
     """细粒度压缩（m小、entry重叠）配Lightning Indexer做Top-K稀疏选择。"""
 

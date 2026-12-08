@@ -9,7 +9,7 @@ from ..parallel.tensor import (
     require_divisible, tp_all_gather_logits, tp_embedding_all_reduce,
 )
 from .base import (
-    OperatorContext, OperatorEstimate,
+    OperatorContext, OperatorEstimate, bool_param,
     TransformerOperator, blocked_bytes, effective_element_bytes, gemm,
     resolve_weight_dtype,
 )
@@ -38,7 +38,7 @@ class TokenEmbeddingOperator(TransformerOperator):
         )
         require_divisible(dimension_name, table_rows, config.parallelism.tensor_parallel)
         weight_dtype = resolve_weight_dtype(config, spec)
-        if bool(spec.get("tied_lm_head", True)) and (
+        if bool_param(spec, "tied_lm_head", True) and (
             table_rows != config.model.padded_vocab_size
             or embedding_dim != config.model.hidden_size
             or weight_dtype != config.model.weight_dtype
@@ -50,7 +50,7 @@ class TokenEmbeddingOperator(TransformerOperator):
 
     def estimate(self, spec, ctx):
         model, tp = ctx.model, ctx.tp
-        tied = bool(spec.get("tied_lm_head", True))
+        tied = bool_param(spec, "tied_lm_head", True)
         table_rows = int(spec.get("vocab_size", 0) or model.padded_vocab_size)
         embedding_dim = int(spec.get("embedding_dim", 0) or model.hidden_size)
         weight_dtype = resolve_weight_dtype(ctx.config, spec)
@@ -138,6 +138,8 @@ class AttnResOperator(TransformerOperator):
         blocks = self._block_count(spec, config.model.layer_count)
         if blocks <= 0:
             raise ValueError("attnres.block_count must be greater than zero")
+        if str(spec.get("site", "layer")).lower() not in {"layer", "attention", "ffn"}:
+            raise ValueError("attnres.site must be layer, attention, or ffn")
 
     @staticmethod
     def _block_count(spec, layer_count: int) -> int:
@@ -158,15 +160,17 @@ class AttnResOperator(TransformerOperator):
         if not block_size:
             block_size = ceil(ctx.model.layer_count / blocks)
         h, layer_count = ctx.model.hidden_size, ctx.occurrence_count
+        site = str(spec.get("site", "layer")).lower()
         ba = effective_element_bytes(ctx.config, ctx.model.activation_dtype)
         calls: list[int] = []
         for layer_index in range(ctx.layer_start, ctx.layer_start + layer_count):
             banks_before = ceil(layer_index / block_size)
-            if banks_before:
+            if site in {"layer", "attention"} and banks_before:
                 calls.append(banks_before + 1)  # Attention前：bank + 当前prefix。
-            banks_for_mlp = layer_index // block_size + 1
-            calls.append(banks_for_mlp + 1)
-        if ctx.include_output:
+            if site in {"layer", "ffn"}:
+                banks_for_mlp = layer_index // block_size + 1
+                calls.append(banks_for_mlp + 1)
+        if ctx.include_output and site in {"layer", "ffn"}:
             calls.append(blocks + 1)
         call_count = len(calls)
         source_total = sum(calls)
@@ -177,8 +181,12 @@ class AttnResOperator(TransformerOperator):
         temporary = blocked_bytes(
             ctx.config, ctx.rows * peak_visible * h, ctx.model.activation_dtype
         )
-        # 每层Attention/MLP各一组RMSNorm+projection，最终输出再一组。
-        parameters = 4 * h * layer_count + (2 * h if ctx.include_output else 0)
+        # 每个site包含一组RMSNorm和pseudo-query projection；layer模式保留
+        # 旧的聚合口径，等价于同层的Attention与FFN两个site。
+        site_count = 2 if site == "layer" else 1
+        parameters = 2 * h * site_count * layer_count
+        if ctx.include_output and site in {"layer", "ffn"}:
+            parameters += 2 * h
         return OperatorEstimate(
             self.type_id, self.chinese_name, call_count,
             global_parameters=parameters,
@@ -192,7 +200,7 @@ class AttnResOperator(TransformerOperator):
             )],
             assumptions=[
                 f"按官方block_size={block_size}逐层计算可见bank，最终共有{blocks}个block。",
-                "首层Attention前bank为空，不执行聚合；FFN前与最终输出聚合按源码计入。",
+                f"AttnRes site={site}；首层Attention前bank为空，不执行聚合。",
                 "block representation属于单次前向临时空间，不作为跨token持久状态。",
                 "聚合算术和HBM流量仍按等效向量操作估算。",
             ], confidence="medium",

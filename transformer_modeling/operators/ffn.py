@@ -8,15 +8,13 @@ from ..core.work_item import WorkItem
 from ..parallel.tensor import require_divisible, tp_all_reduce_hidden
 from .base import (
     CommunicationRequest, OperatorContext, OperatorEstimate,
-    TransformerOperator, effective_element_bytes, gemm, int_param,
+    TransformerOperator, bool_param, effective_element_bytes, gemm, int_param,
     resolve_weight_dtype,
 )
 
 ROUTINGS = {"learned", "hash"}
 # 路由打分的vector ops常数：打分函数越复杂，每个专家得分的元素级开销越高。
 GATE_OPS = {"sigmoid": 4, "softmax": 5, "sqrtsoftplus": 7}
-
-
 class DenseFFNOperator(TransformerOperator):
     type_id, chinese_name, slot = "dense_ffn", "Dense FFN", "ffn"
     implementations = {"default", "gelu"}
@@ -50,8 +48,6 @@ class DenseFFNOperator(TransformerOperator):
             temporary_bytes=ceil(ctx.rows * local * ba), work_items=items,
             communication_requests=tp_all_reduce_hidden(ctx, "ffn"), confidence="high",
         )
-
-
 class GatedFFNOperator(TransformerOperator):
     type_id, chinese_name, slot = "gated_ffn", "Dense Gated FFN", "ffn"
     implementations = {"default", "swiglu", "fused_gate_up", "situ_glu"}
@@ -98,8 +94,6 @@ class GatedFFNOperator(TransformerOperator):
             work_items=[gate_up, activation, down],
             communication_requests=tp_all_reduce_hidden(ctx, "ffn"), confidence="high",
         )
-
-
 class MoEOperator(TransformerOperator):
     type_id, chinese_name, slot = "moe", "Mixture of Experts", "ffn"
     implementations = {"default", "standard_moe", "latent_moe_approx"}
@@ -148,10 +142,14 @@ class MoEOperator(TransformerOperator):
         )
         latent = int(spec.get("latent_size", 0))
         routing = str(spec.get("routing", "learned")).lower()
+        normalize_topk = bool_param(spec, "norm_topk_prob", False)
         gate_const = GATE_OPS[str(spec.get("gate_activation", "softmax")).lower()]
         wdtype = resolve_weight_dtype(ctx.config, spec)
         rdtype = resolve_weight_dtype(ctx.config, spec, "routed_expert_weight_dtype", wdtype)
-        sdtype = resolve_weight_dtype(ctx.config, spec, "shared_expert_weight_dtype", wdtype)
+        sdtype, ldtype = resolve_weight_dtype(ctx.config, spec, "shared_expert_weight_dtype", wdtype), resolve_weight_dtype(ctx.config, spec, "latent_weight_dtype", wdtype)
+        router_dtype = resolve_weight_dtype(ctx.config, spec, "router_weight_dtype", wdtype)
+        router_bias_dtype = resolve_weight_dtype(ctx.config, spec, "router_bias_dtype", router_dtype)
+        latent_norm = bool(spec.get("latent_norm", False))
         gated = str(spec.get("activation", "swiglu")).lower() in {
             "swiglu", "gated", "situ",
         }
@@ -162,15 +160,20 @@ class MoEOperator(TransformerOperator):
         local_latent = latent // ctx.tp
         latent_params = 2 * h * latent if latent else 0
         router_width = 0 if routing == "hash" else experts
+        router_bias_params = experts * bool(spec.get("router_correction_bias", False))
+        latent_norm_params = latent * latent_norm
         global_params = count * (
-            factor * io * (experts * width + shared) + h * router_width + latent_params
+            factor * io * (experts * width + shared) + h * router_width + router_bias_params
+            + latent_params + latent_norm_params
         )
         local_expert_params = factor * io * local_experts * local_width
         local_shared_params = factor * io * local_shared
-        local_router_params = h * router_width
+        local_router_params = h * router_width + router_bias_params
         local_latent_params = 2 * h * local_latent
+        local_latent_norm_params = local_latent * latent_norm
         local_params = count * (
-            local_expert_params + local_shared_params + local_router_params + local_latent_params
+            local_expert_params + local_shared_params + local_router_params
+            + local_latent_params + local_latent_norm_params
         )
         ba = effective_element_bytes(ctx.config, model.activation_dtype)
         brw = effective_element_bytes(ctx.config, rdtype)
@@ -196,6 +199,9 @@ class MoEOperator(TransformerOperator):
             route_bytes = (
                 ctx.rows * experts * model.logits_bytes + global_assignments * io * ba
             ) * count
+            if normalize_topk:
+                route_ops += 2 * ctx.rows * topk * count
+                route_bytes += 2 * ctx.rows * topk * model.logits_bytes * count
         route = WorkItem(
             "layers.moe_topk_dispatch", "vector", route_ops, route_bytes, count, route_ops,
         )
@@ -236,13 +242,17 @@ class MoEOperator(TransformerOperator):
         if routing != "hash":
             items.insert(0, gemm(
                 "layers.moe_router", ctx.rows, h, experts, ctx, model.logits_bytes,
-                weight_dtype=wdtype,
+                weight_dtype=router_dtype,
             ))
         if latent:
-            items.insert(1, gemm("layers.moe_latent_down", ctx.rows, h, local_latent, ctx,
-                                 weight_dtype=wdtype))
-            items.append(gemm("layers.moe_latent_up", ctx.rows, local_latent, h, ctx,
-                              weight_dtype=wdtype))
+            items.insert(1, gemm("layers.moe_latent_down", ctx.rows, h, local_latent, ctx, weight_dtype=ldtype))
+            if latent_norm:
+                norm_ops = 5 * assignments * local_latent * count
+                items.append(WorkItem(
+                    "layers.moe_latent_norm", "vector", norm_ops,
+                    2 * assignments * local_latent * ba * count, count, norm_ops,
+                ))
+            items.append(gemm("layers.moe_latent_up", ctx.rows, local_latent, h, ctx, weight_dtype=ldtype))
         if local_shared:
             shared_ctx = OperatorContext(ctx.config, ctx.phase, ctx.batch_size,
                                          ctx.token_length, ctx.attention_length, count)
@@ -264,15 +274,13 @@ class MoEOperator(TransformerOperator):
         if ctx.ep > 1:
             payload = global_assignments * io * ba
             comm.extend((
-                CommunicationRequest("layers.moe_dispatch_all_to_all", "专家Dispatch", "all_to_all", "ep", payload, count),
-                CommunicationRequest("layers.moe_combine_all_to_all", "专家Combine", "all_to_all", "ep", payload, count),
+                CommunicationRequest("layers.moe_dispatch_all_to_all", "专家Dispatch", "all_to_all", "ep", payload, count), CommunicationRequest("layers.moe_combine_all_to_all", "专家Combine", "all_to_all", "ep", payload, count),
             ))
         temp = ceil(max(
             assignments * io * ba, assignments * first_n * ba, ctx.rows * local_latent * ba,
         ))
         assumptions = ["EP专家负载采用理想平均分配，不模拟热点专家。"]
-        if latent:
-            assumptions.append("Latent投影按TP列切分建模，latent域的All-Gather开销未单独建模。")
+        if latent: assumptions.append("Latent投影按TP列切分建模，latent域All-Gather未单独建模。")
         if routing == "hash":
             assumptions.append("Hash路由不含可学习打分权重，分派按确定映射计成本。")
         if spec.get("routed_scaling_factor") is not None:
@@ -287,7 +295,9 @@ class MoEOperator(TransformerOperator):
         for dtype, value in (
             (rdtype, local_expert_params * count),
             (sdtype, local_shared_params * count),
-            (wdtype, (local_router_params + local_latent_params) * count),
+            (router_dtype, (h * router_width) * count),
+            (router_bias_dtype, router_bias_params * count),
+            (ldtype, (local_latent_params + local_latent_norm_params) * count),
         ):
             if value:
                 buckets[dtype] = buckets.get(dtype, 0) + value
@@ -298,6 +308,7 @@ class MoEOperator(TransformerOperator):
                 "shared_expert_parameters": local_shared_params * count,
                 "router_parameters": local_router_params * count,
                 "latent_projection_parameters": local_latent_params * count,
+                "latent_norm_parameters": local_latent_norm_params * count,
             }, persistent_state_bytes=hash_state,
             state_breakdown=(
                 {"hash_route_table_bytes": hash_state} if hash_state else {}

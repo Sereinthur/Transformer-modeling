@@ -79,10 +79,8 @@ class HardwareSpec:
     """芯片算力、显存和启动开销。"""
     name: str                                                              # 芯片名称
     peak_ops_per_second: float | None                                      # 峰值算力；MX格式可只做容量分析
-    measured_ops_per_second: float | None                                  # 用户提供的外部实测计算上限；存在时优先使用
     device_memory_capacity_bytes: int                                      # 显存总容量（字节）
     peak_memory_bandwidth_bytes_per_second: float                          # HBM 峰值带宽（字节/秒）
-    measured_memory_bandwidth_bytes_per_second: float | None                # HBM 实测读取带宽（字节/秒），没有则用峰值×效率
     kernel_launch_latency_seconds: float                                   # 单次 kernel 启动延迟（秒）
     matrix_tile_m: int | None = None                                      # Tensor Core tile 的 M 维度（用于算 tile 对齐效率）
     matrix_tile_n: int | None = None                                      # Tensor Core tile 的 N 维度
@@ -93,63 +91,36 @@ class HardwareSpec:
     interconnect: InterconnectSpec = InterconnectSpec("ring", None, None)  # TP/EP集合通信与PP传输参数
 
     peak_ops_by_dtype: dict[str, float] | None = None
-    measured_ops_by_dtype: dict[str, float] | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any], weight_dtype: str) -> "HardwareSpec":
         compute = data.get("compute", {})
         throughput = compute.get("throughput", {})
-        measured_throughput = compute.get("measured_throughput", {})
-        dtype_key = (
-            "mxfp4_mxfp8_ops_per_second"
-            if weight_dtype.lower() == "mxfp4"
-            else f"{weight_dtype.lower()}_dense_ops_per_second"
-        )
+        dtype_key = f"{weight_dtype.lower()}_dense_ops_per_second"
         peak = throughput.get(dtype_key)
-        measured_peak = measured_throughput.get(dtype_key)
         peak_by_dtype = {
             key.removesuffix("_dense_ops_per_second"): float(value)
             for key, value in throughput.items()
             if key.endswith("_dense_ops_per_second") and value is not None
         }
-        if throughput.get("mxfp4_mxfp8_ops_per_second") is not None:
-            shared = float(throughput["mxfp4_mxfp8_ops_per_second"])
-            peak_by_dtype.update({"mxfp4": shared, "mxfp8": shared})
-        measured_by_dtype = {
-            key.removesuffix("_dense_ops_per_second"): float(value)
-            for key, value in measured_throughput.items()
-            if key.endswith("_dense_ops_per_second") and value is not None
-        }
-        if measured_throughput.get("mxfp4_mxfp8_ops_per_second") is not None:
-            shared = float(measured_throughput["mxfp4_mxfp8_ops_per_second"])
-            measured_by_dtype.update({"mxfp4": shared, "mxfp8": shared})
         memory = data.get("device_memory", {})
         runtime = data.get("runtime", {})
         tile = compute.get("matrix_tile", {}) or {}
         spec = cls(
             name=str(data.get("name", "unnamed_accelerator")),
             peak_ops_per_second=(
-                float(peak if peak is not None else measured_peak)
-                if peak is not None or measured_peak is not None else None
-            ),
-            measured_ops_per_second=(
-                float(measured_peak) if measured_peak is not None else None
+                float(peak) if peak is not None else None
             ),
             device_memory_capacity_bytes=int(memory.get("capacity_bytes", 0)),
             peak_memory_bandwidth_bytes_per_second=float(
                 memory.get("peak_bandwidth_bytes_per_second", 0)
             ),
-            measured_memory_bandwidth_bytes_per_second=(
-                float(memory["measured_read_bandwidth_bytes_per_second"])
-                if memory.get("measured_read_bandwidth_bytes_per_second") is not None
-                else None
-            ),
             kernel_launch_latency_seconds=float(
                 runtime.get("kernel_launch_latency_seconds", 0)
             ),
-            matrix_tile_m=int(tile["m"]) if tile.get("m") else None,
-            matrix_tile_n=int(tile["n"]) if tile.get("n") else None,
-            matrix_tile_k=int(tile["k"]) if tile.get("k") else None,
+            matrix_tile_m=int(tile["m"]) if tile.get("m") is not None else None,
+            matrix_tile_n=int(tile["n"]) if tile.get("n") is not None else None,
+            matrix_tile_k=int(tile["k"]) if tile.get("k") is not None else None,
             runtime_reserved_bytes=int(memory.get("reserved_capacity_bytes", 0)),
             baseline_unavailable_bytes=int(
                 memory.get("baseline_unavailable_bytes", 0)
@@ -157,20 +128,12 @@ class HardwareSpec:
             device_count=int(data.get("device_count", 1)),
             interconnect=InterconnectSpec.from_dict(data.get("interconnect", {})),
             peak_ops_by_dtype=peak_by_dtype,
-            measured_ops_by_dtype=measured_by_dtype,
         )
         # 进行参数检查
         if spec.peak_ops_per_second is not None:
             _positive("hardware peak compute throughput", spec.peak_ops_per_second)
-        if spec.measured_ops_per_second is not None:
-            _positive("hardware measured compute throughput", spec.measured_ops_per_second)
         _positive("device memory capacity", spec.device_memory_capacity_bytes)
         _positive("peak device-memory bandwidth", spec.peak_memory_bandwidth_bytes_per_second)
-        if spec.measured_memory_bandwidth_bytes_per_second is not None:
-            _positive(
-                "measured device-memory bandwidth",
-                spec.measured_memory_bandwidth_bytes_per_second,
-            )
         if spec.kernel_launch_latency_seconds < 0:
             raise ValueError("kernel launch latency cannot be negative")
         if spec.runtime_reserved_bytes < 0:
@@ -185,7 +148,7 @@ class HardwareSpec:
         return spec
 
     def effective_compute_ops_per_second(self, dtype: str | None = None) -> float:
-        """用于成本模型的计算上限：优先采用用户提供的外部实测值。"""
+        """用于成本模型的计算峰值。"""
 
         value, _ = self.compute_throughput(dtype)
         if value is None:
@@ -195,15 +158,12 @@ class HardwareSpec:
     def compute_throughput(self, dtype: str | None) -> tuple[float | None, str]:
         """Return throughput and provenance for one WorkItem compute format."""
         selected = (dtype or "").lower()
-        measured = (self.measured_ops_by_dtype or {}).get(selected)
-        if measured is not None:
-            return measured, "measured"
         peak = (self.peak_ops_by_dtype or {}).get(selected)
         if peak is not None:
             return peak, "peak"
-        fallback = self.measured_ops_per_second or self.peak_ops_per_second
+        fallback = self.peak_ops_per_second
         return fallback, "model_default_fallback" if fallback is not None else "missing"
 
     @property
     def performance_supported(self) -> bool:
-        return self.measured_ops_per_second is not None or self.peak_ops_per_second is not None
+        return self.peak_ops_per_second is not None

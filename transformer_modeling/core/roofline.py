@@ -39,14 +39,11 @@ class OperatorCostModel:
 
     # ─────────────────────────────────────────────────────────────────────
     # 有效 HBM 带宽
-    #   有实测值 → 用实测值
-    #   没有     → 峰值带宽 × hbm_efficiency（默认 80%）
+    #   峰值带宽 × hbm_efficiency
     # ─────────────────────────────────────────────────────────────────────
     @property
     def effective_memory_bandwidth(self) -> float:
         hardware = self.config.hardware
-        if hardware.measured_memory_bandwidth_bytes_per_second is not None:
-            return hardware.measured_memory_bandwidth_bytes_per_second
         return (
             hardware.peak_memory_bandwidth_bytes_per_second
             * self.config.execution.hbm_efficiency

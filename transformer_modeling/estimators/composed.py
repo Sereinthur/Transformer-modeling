@@ -35,6 +35,7 @@ def _decode_summary(config, details: bool,
         first["pipeline_schedule"]["steady_state_interval_seconds"]
         + last["pipeline_schedule"]["steady_state_interval_seconds"]
     ) / 2
+    micro_batch = config.serving.batch_size // config.parallelism.pipeline_microbatches
     return {
         "steps": steps,
         "total_latency_seconds": total,
@@ -42,13 +43,18 @@ def _decode_summary(config, details: bool,
             "mean_seconds": mean,
             "first_seconds": first["latency_seconds"],
             "last_seconds": last["latency_seconds"],
-            "steady_state_seconds": mean,
+            "request_average_seconds": mean,
             "pipeline_service_interval_seconds": pipeline_service_interval,
         },
         "first_step": first,
         "last_step": last,
         "performance_complete": first["performance_complete"] and last["performance_complete"],
-        "steady_state_output_tokens_per_second": config.serving.batch_size / mean if mean else None,
+        "request_average_output_tokens_per_second": (
+            config.serving.batch_size / mean if mean else None
+        ),
+        "pipeline_service_output_tokens_per_second": (
+            micro_batch / pipeline_service_interval if pipeline_service_interval else None
+        ),
     }, total
 
 
@@ -69,8 +75,8 @@ def _pd_summary(config, prefill_seconds: float, decode_seconds: float,
     candidates = {"prefill_pool": prefill_rate, "decode_pool": decode_rate, "transfer_link": link_rate}
     valid = {key: value for key, value in candidates.items() if value is not None}
     return {
-        "enabled": True, "payload_bytes_per_rank": payload,
-        "payload_scope": "all_pipeline_stages_per_rank",
+        "enabled": True, "payload_bytes_per_request": payload,
+        "payload_scope": "sum_of_pipeline_stage_sequence_state",
         "transfer_seconds": transfer, "handoff_visible_seconds": visible,
         "max_requests_per_second": candidates,
         "system_max_requests_per_second": min(valid.values()) if valid else None,
@@ -133,7 +139,10 @@ def estimate_composed(config, details: bool = True, include_scaling: bool = True
         )
     result: dict[str, Any] = {
         "schema_version": 3,
-        "model": _model_summary(config, capacity),
+        "model": {
+            **_model_summary(config, capacity),
+            "accumulation_dtype": config.model.dtype.accumulation,
+        },
         "workload": {
             "batch_size": config.serving.batch_size,
             "prompt_length": config.serving.prompt_length,
@@ -177,27 +186,38 @@ def estimate_composed(config, details: bool = True, include_scaling: bool = True
         )
     complete = prefill["performance_complete"] and decode["performance_complete"] and not incomplete_extra
     result["validity"]["performance_complete"] = complete
-    prefill_seconds = prefill["latency_seconds"]
-    pd = _pd_summary(config, prefill_seconds, decode_seconds, capacity)
-    completion = prefill_seconds + pd["handoff_visible_seconds"] + decode_seconds
+    prefill_batch_makespan = prefill["latency_seconds"]
+    device_ttft = prefill["pipeline_schedule"]["first_microbatch_latency_seconds"]
+    pd = _pd_summary(config, prefill_batch_makespan, decode_seconds, capacity)
+    completion = prefill_batch_makespan + pd["handoff_visible_seconds"] + decode_seconds
     performance = {
         "prefill": prefill,
         "decode": decode,
-        "first_token": {"ttft_seconds": prefill_seconds},
-        "request": {"completion_latency_seconds": completion},
+        "first_token": {
+            "prefill_device_ttft_seconds": device_ttft,
+            "scope": "prefill_device_after_first_microbatch_dispatch",
+            "excludes": [
+                "queueing", "request_parsing", "tokenization",
+                "network_response", "pd_handoff",
+            ],
+        },
+        "prefill_batch_makespan_seconds": prefill_batch_makespan,
+        "fixed_batch": {"completion_makespan_seconds": completion},
         "throughput": {
-            "batch_average_output_tokens_per_second": (
+            "fixed_batch_average_output_tokens_per_second": (
                 config.serving.batch_size * config.serving.output_length / completion
             ),
-            "batch_average_requests_per_second": config.serving.batch_size / completion,
-            "steady_state_decode_output_tokens_per_second": decode.get(
-                "steady_state_output_tokens_per_second"
+            "fixed_batch_average_requests_per_second": config.serving.batch_size / completion,
+            "request_average_decode_output_tokens_per_second": decode.get(
+                "request_average_output_tokens_per_second"
+            ),
+            "pipeline_service_decode_output_tokens_per_second": decode.get(
+                "pipeline_service_output_tokens_per_second"
             ),
         },
         "pd_disaggregation": pd,
         "compute_throughput_fallback_formats": sorted(fallback_formats),
         "modeled_proxy_latency_seconds": completion,
-        "known_latency_lower_bound_seconds": completion,
     }
     result["performance"] = performance
     if include_scaling and config.hardware.device_count > 1:
@@ -213,7 +233,7 @@ def estimate_composed(config, details: bool = True, include_scaling: bool = True
         baseline = estimate_composed(baseline_config, False, False)
         baseline_perf = baseline.get("performance")
         if baseline_perf:
-            baseline_latency = baseline_perf["request"]["completion_latency_seconds"]
+            baseline_latency = baseline_perf["fixed_batch"]["completion_makespan_seconds"]
             speedup = baseline_latency / completion
             performance["scaling"] = {
                 "available": True, "baseline_completion_seconds": baseline_latency,

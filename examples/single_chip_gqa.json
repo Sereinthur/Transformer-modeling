@@ -2,33 +2,38 @@
   "_说明": "单芯片GQA模型示例。所有容量用byte、带宽用byte/s、时间用second。",
   "schema_version": 3,
   "hardware": {
-    "_说明": "芯片峰值算力、矩阵Tile、HBM和运行时启动参数。",
-    "name": "example_100t_80g_accelerator",
+    "_说明": "B200 HGX 单卡稠密峰值；不使用结构化稀疏宣传口径。",
+    "name": "NVIDIA_B200_HGX",
+    "profile_id": "nvidia-b200-hgx-180gb",
     "device_count": 1,
     "compute": {
       "_说明": "按模型权重精度选择对应的dense峰值吞吐。",
       "throughput": {
-        "fp16_dense_ops_per_second": 100000000000000
+        "fp16_dense_ops_per_second": 2250000000000000,
+        "bf16_dense_ops_per_second": 2250000000000000,
+        "fp8_dense_ops_per_second": 4500000000000000,
+        "mxfp8_dense_ops_per_second": 4500000000000000,
+        "mxfp4_dense_ops_per_second": 9000000000000000
       },
       "matrix_tile": {
         "m": 16,
         "n": 16,
-        "k": 16
+        "k": 32
       }
     },
     "device_memory": {
-      "_说明": "若填写实测读取带宽，模型直接将其作为有效payload带宽。",
-      "type": "HBM",
-      "capacity_bytes": 85899345920,
-      "peak_bandwidth_bytes_per_second": 2000000000000,
-      "reserved_capacity_bytes": 1073741824
+      "_说明": "有效 payload 带宽等于峰值带宽乘以 HBM 效率。",
+      "type": "HBM3e",
+      "capacity_bytes": 193273528320,
+      "peak_bandwidth_bytes_per_second": 7700000000000,
+      "reserved_capacity_bytes": 21474836480
     },
     "runtime": {
       "kernel_launch_latency_seconds": 5e-06
     },
     "interconnect": {
       "topology": "ring",
-      "effective_channel_bandwidth_bytes_per_second": 100000000000,
+      "effective_channel_bandwidth_bytes_per_second": 900000000000,
       "collective_step_latency_seconds": 2e-06
     }
   },

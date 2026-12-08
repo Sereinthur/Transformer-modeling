@@ -9,8 +9,9 @@ from ..parallel.tensor import require_divisible, tp_all_reduce_hidden
 from .base import (
     OperatorContext, OperatorEstimate, TransformerOperator, blocked_bytes,
     effective_element_bytes, gemm, int_param, paged_kv_tokens,
-    resolve_weight_dtype,
+    resolve_weight_dtype, storage_bytes,
 )
+from .runtime_profiles import enabled as runtime_enabled, missing_runtime_bound, vllm_dsa
 
 
 class DSAAttentionOperator(TransformerOperator):
@@ -25,7 +26,7 @@ class DSAAttentionOperator(TransformerOperator):
     # MLA is the implementation used by DSA here, rather than a second editor
     # operator that users need to place in the linear sequence.
     type_id, chinese_name, slot = "dsa_attention", "DSA", "attention"
-    implementations = {"default", "mla_dsa"}
+    implementations = {"default", "mla_dsa", "vllm_dsa_sparse_mla"}
     _INDEXER_MODES = {"full", "shared"}
 
     def validate(self, spec, config):
@@ -43,6 +44,9 @@ class DSAAttentionOperator(TransformerOperator):
         if mode not in self._INDEXER_MODES:
             raise ValueError("dsa_attention.indexer_mode must be full or shared")
         resolve_weight_dtype(config, spec)
+        layout = str(spec.get("indexer_cache_format", "fp8_scale_per_128")).lower()
+        if layout not in {"plain", "fp8_scale_per_128", "mxfp4_scale_per_32"}:
+            raise ValueError("dsa_attention.indexer_cache_format is invalid")
 
     def estimate(self, spec, ctx):
         model, count, h = ctx.model, ctx.occurrence_count, ctx.model.hidden_size
@@ -62,7 +66,11 @@ class DSAAttentionOperator(TransformerOperator):
         idx_dim, topk = int_param(spec, "indexer_head_dim"), int_param(spec, "index_topk")
         mode = str(spec.get("indexer_mode", "full")).lower()
         is_full = mode == "full"
+        cache_layout = str(spec.get("indexer_cache_format", "fp8_scale_per_128")).lower()
         wdtype = resolve_weight_dtype(ctx.config, spec)
+        index_weight_dtype = resolve_weight_dtype(
+            ctx.config, spec, "indexer_weight_dtype", wdtype
+        )
         ba = effective_element_bytes(ctx.config, model.activation_dtype)
         bkv = effective_element_bytes(ctx.config, model.kv_dtype)
         rows, length = ctx.rows, ctx.token_length
@@ -96,7 +104,8 @@ class DSAAttentionOperator(TransformerOperator):
             items.extend((
                 gemm("layers.dsa_indexer_q", rows, qr, idx_heads * idx_dim, local_ctx, weight_dtype=wdtype),
                 gemm("layers.dsa_indexer_k", rows, h, idx_dim, local_ctx, weight_dtype=wdtype),
-                gemm("layers.dsa_indexer_weights", rows, h, idx_heads, local_ctx, weight_dtype=wdtype),
+                gemm("layers.dsa_indexer_weights", rows, h, idx_heads, local_ctx,
+                     weight_dtype=index_weight_dtype),
             ))
             if ctx.phase == "prefill":
                 score_ops = ctx.batch_size * idx_heads * idx_dim * length * (length + 1) * count
@@ -141,15 +150,28 @@ class DSAAttentionOperator(TransformerOperator):
         )
         state_breakdown = {"dsa_mla_latent_kv_cache_bytes": mla_state}
         if is_full:
-            index_state = blocked_bytes(
-                ctx.config, ctx.batch_size * count * stored * idx_dim, model.kv_dtype
-            )
+            if spec.implementation == "vllm_dsa_sparse_mla" and runtime_enabled(ctx):
+                index_state = storage_bytes(ctx.batch_size * count * stored * idx_dim, cache_layout)
+            else:
+                index_state = blocked_bytes(
+                    ctx.config, ctx.batch_size * count * stored * idx_dim, model.kv_dtype
+                )
             state_breakdown["dsa_indexer_key_cache_bytes"] = index_state
         state = sum(state_breakdown.values())
         assumptions = [
             "DSA 主注意力按 token-level Top-K 精确注意力近似；不展开选择索引的访存布局。",
             "IndexShare shared 层复用最近 full 层的 Top-K 索引，因此不重复计 Indexer 投影、打分或 Indexer Key cache。",
         ]
+        memory_items = []
+        if spec.implementation == "vllm_dsa_sparse_mla" and is_full:
+            # vLLM gathers quantized Index-K before the prefill score kernel.
+            gather = storage_bytes(max(1, ctx.attention_length) * idx_dim, cache_layout)
+            memory_items = vllm_dsa(ctx, topk, gather) if runtime_enabled(ctx) else []
+            assumptions.extend(missing_runtime_bound("vllm_dsa_sparse_mla", ctx))
+            assumptions.append(f"Indexer Key cache采用{cache_layout}物理布局；MTP iteration-level IndexShare仍未建模。")
+        buckets = {wdtype: (mla_local + (index_local - h * idx_heads if is_full else 0)) * count}
+        if is_full:
+            buckets[index_weight_dtype] = buckets.get(index_weight_dtype, 0) + h * idx_heads * count
         return OperatorEstimate(
             self.type_id, self.chinese_name, count, global_per * count, local_per * count,
             {
@@ -158,5 +180,6 @@ class DSAAttentionOperator(TransformerOperator):
             }, state, state_breakdown,
             ceil(rows * max(qr, heads * dq, idx_heads * idx_dim) * ba), items,
             tp_all_reduce_hidden(local_ctx, "dsa_attention"), assumptions, "medium",
-            local_parameters_by_dtype={wdtype: local_per * count},
+            local_parameters_by_dtype=buckets,
+            memory_items=memory_items,
         )

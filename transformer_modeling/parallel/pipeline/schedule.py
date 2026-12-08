@@ -58,10 +58,10 @@ def pipeline_schedule(
     busy_slot_seconds = microbatches * sum(stage_compute_seconds) #所有stage实际工作总时间
     available_slot_seconds = stage_count * makespan #所有stage可用总时间
     idle_slot_seconds = max(0.0, available_slot_seconds - busy_slot_seconds) #所有stage空闲总时间
-    # 稳态每轮间隔：瓶颈资源（最慢stage算力或最慢链路）的占用 × microbatch数，
-    # 且不低于单个microbatch的流水全程；用于token间可流水的稳态吞吐口径。
+    # 稳态下每完成一个微批的间隔就是瓶颈计算资源或链路的单微批占用时间。
+    # 一个完整 batch 的服务时间由 makespan_seconds 表示，不能混入该指标。
     cycle = max(max(stage_compute_seconds), max(stage_send_seconds))
-    steady_interval = max(microbatches * cycle, round_trip)
+    steady_interval = cycle
     return {
         "makespan_seconds": makespan,
         "first_microbatch_latency_seconds": round_trip,

@@ -39,7 +39,7 @@ class LatentMoETests(unittest.TestCase):
         baseline = equivalent_width(data)
         with_latent = estimate(Config.from_dict(data), False)["model"]["parameters"]
         without = estimate(Config.from_dict(baseline), False)["model"]["parameters"]
-        self.assertEqual(with_latent - without, 92 * 2 * 7168 * 3584)
+        self.assertEqual(with_latent - without, 92 * (2 * 7168 * 3584 + 3584))
 
     def test_all_to_all_payload_uses_latent_width(self):
         data = latent_data(tp=2, ep=8)

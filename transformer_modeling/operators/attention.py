@@ -9,7 +9,7 @@ from ..parallel.tensor import require_divisible, tp_all_reduce_hidden
 from .base import (
     OperatorContext, OperatorEstimate,
     TransformerOperator, blocked_bytes, effective_element_bytes,
-    gemm, int_param, local_kv_heads, optional_int, paged_kv_tokens,
+    bool_param, gemm, int_param, local_kv_heads, optional_int, paged_kv_tokens,
     resolve_kv_cache_dtype, resolve_weight_dtype, windowed_pairs, windowed_tokens,
 )
 
@@ -29,7 +29,7 @@ class StandardAttentionOperator(TransformerOperator):
         require_divisible("standard_attention query_heads", qh, tp)
         if kvh % tp and tp % kvh:
             raise ValueError("standard_attention KV heads cannot shard or group-replicate for TP")
-        if bool(spec.get("query_width_equals_hidden", True)) and qh * dim != config.model.hidden_size:
+        if bool_param(spec, "query_width_equals_hidden", True) and qh * dim != config.model.hidden_size:
             raise ValueError("standard_attention query_heads * head_dim must equal hidden_size")
         for field in ("sliding_window", "q_lora_rank", "o_lora_rank"):
             optional_int(spec, field)
@@ -38,6 +38,8 @@ class StandardAttentionOperator(TransformerOperator):
             raise ValueError("standard_attention o_groups must divide query_heads")
         if groups > 1 and groups % tp:
             raise ValueError("standard_attention o_groups must be divisible by tensor_parallel")
+        bool_param(spec, "shared_kv_projection", False)
+        bool_param(spec, "attention_sink", False)
         resolve_weight_dtype(config, spec)
         resolve_kv_cache_dtype(config, spec)
 
@@ -49,8 +51,8 @@ class StandardAttentionOperator(TransformerOperator):
         window = optional_int(spec, "sliding_window")
         qr, orank = optional_int(spec, "q_lora_rank"), optional_int(spec, "o_lora_rank")
         groups = int(spec.get("o_groups", 1))
-        shared_kv = bool(spec.get("shared_kv_projection", False))
-        attention_sink = bool(spec.get("attention_sink", False))
+        shared_kv = bool_param(spec, "shared_kv_projection", False)
+        attention_sink = bool_param(spec, "attention_sink", False)
         wdtype = resolve_weight_dtype(ctx.config, spec)
         kv_dtype = resolve_kv_cache_dtype(ctx.config, spec)
         local_qh, local_kvh = qh // ctx.tp, local_kv_heads(kvh, ctx.tp)

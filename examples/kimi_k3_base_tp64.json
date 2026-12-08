@@ -3,9 +3,9 @@
   "schema_version": 3,
   "preset_id": "kimi-k3-official",
   "hardware": {
-    "name": "Synthetic_MXFP_Supernode_Device", "device_count": 32,
-    "compute": {"throughput": {"mxfp4_mxfp8_ops_per_second": 4500000000000000, "bf16_dense_ops_per_second": 1125000000000000.0}, "matrix_tile": {"m": 16, "n": 16, "k": 32}},
-    "device_memory": {"type": "HBM3e", "capacity_bytes": 206158430208, "peak_bandwidth_bytes_per_second": 8000000000000, "reserved_capacity_bytes": 21474836480},
+    "name": "NVIDIA_B200_HGX_32way", "profile_id": "nvidia-b200-hgx-180gb", "device_count": 32,
+    "compute": {"throughput": {"fp16_dense_ops_per_second": 2250000000000000, "bf16_dense_ops_per_second": 2250000000000000, "fp8_dense_ops_per_second": 4500000000000000, "mxfp8_dense_ops_per_second": 4500000000000000, "mxfp4_dense_ops_per_second": 9000000000000000}, "matrix_tile": {"m": 16, "n": 16, "k": 32}},
+    "device_memory": {"type": "HBM3e", "capacity_bytes": 193273528320, "peak_bandwidth_bytes_per_second": 7700000000000, "reserved_capacity_bytes": 21474836480},
     "runtime": {"kernel_launch_latency_seconds": 5e-06},
     "interconnect": {"topology": "crossbar", "effective_channel_bandwidth_bytes_per_second": 900000000000, "collective_step_latency_seconds": 2e-06, "pipeline_effective_bandwidth_bytes_per_second": 200000000000, "pipeline_transfer_latency_seconds": 5e-06}
   },

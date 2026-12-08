@@ -2,30 +2,35 @@
   "_说明": "4芯片Tensor Parallel GQA示例；单一同构Ring互联域。",
   "schema_version": 3,
   "hardware": {
-    "name": "example_4x100t_80g_ring",
+    "name": "NVIDIA_B200_HGX_4way",
+    "profile_id": "nvidia-b200-hgx-180gb",
     "device_count": 4,
     "compute": {
       "throughput": {
-        "fp16_dense_ops_per_second": 100000000000000
+        "fp16_dense_ops_per_second": 2250000000000000,
+        "bf16_dense_ops_per_second": 2250000000000000,
+        "fp8_dense_ops_per_second": 4500000000000000,
+        "mxfp8_dense_ops_per_second": 4500000000000000,
+        "mxfp4_dense_ops_per_second": 9000000000000000
       },
       "matrix_tile": {
         "m": 16,
         "n": 16,
-        "k": 16
+        "k": 32
       }
     },
     "device_memory": {
       "type": "HBM",
-      "capacity_bytes": 85899345920,
-      "peak_bandwidth_bytes_per_second": 2000000000000,
-      "reserved_capacity_bytes": 1073741824
+      "capacity_bytes": 193273528320,
+      "peak_bandwidth_bytes_per_second": 7700000000000,
+      "reserved_capacity_bytes": 21474836480
     },
     "runtime": {
       "kernel_launch_latency_seconds": 5e-06
     },
     "interconnect": {
       "topology": "ring",
-      "effective_channel_bandwidth_bytes_per_second": 100000000000,
+      "effective_channel_bandwidth_bytes_per_second": 900000000000,
       "collective_step_latency_seconds": 2e-06
     }
   },

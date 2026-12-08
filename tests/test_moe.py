@@ -2,6 +2,7 @@ import copy
 import unittest
 
 from transformer_modeling import Config, estimate
+from transformer_modeling.models import get_preset
 
 from helpers import example, parallel, phase_operators
 
@@ -17,6 +18,15 @@ class MoeTests(unittest.TestCase):
         self.assertIn("layers.moe_router", names)
         self.assertIn("layers.moe_expert_down", names)
         self.assertIn("layers.moe_combine", names)
+
+    def test_qwen_topk_normalization_is_modeled_when_enabled(self):
+        data = copy.deepcopy(self.data)
+        data["model"] = get_preset("qwen3-30b-a3b")["model"]
+        data.pop("preset_id", None)
+        result = estimate(Config.from_dict(data), True)
+        moe = next(item for item in phase_operators(result["performance"]["prefill"]) if item["type"] == "moe")
+        dispatch = next(item for item in moe["suboperators"] if item["name"] == "layers.moe_topk_dispatch")
+        self.assertGreater(dispatch["ops"]["executed"], 5 * 2048 * 128)
 
     def test_ep_shards_expert_capacity_and_inserts_two_all_to_all(self):
         base = estimate(Config.from_dict(self.data), True)
@@ -65,6 +75,15 @@ class MoeTests(unittest.TestCase):
         phase = estimate(Config.from_dict(data), False)["performance"]["prefill"]
         # Routing is token-granular: two decode tokens with top-k=8 can keep
         # all eight EP ranks busy even though batch_size is only two.
+        self.assertEqual(phase["active_ep_ranks"], 8)
+        self.assertEqual(phase["ep_utilization"], 1)
+
+    def test_decode_ep_utilization_uses_topk_assignments(self):
+        data = parallel(self.data, ep=8)
+        data["serving"].update(batch_size=1, prompt_length=1, output_length=2)
+        phase = estimate(Config.from_dict(data), False)["performance"]["decode"]["first_step"]
+        # One token is routed to top-k=8 experts, so all eight EP ranks can
+        # receive one assignment under the model's ideal balancing assumption.
         self.assertEqual(phase["active_ep_ranks"], 8)
         self.assertEqual(phase["ep_utilization"], 1)
 

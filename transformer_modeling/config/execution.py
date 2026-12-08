@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from .common import fraction, positive
+from .common import boolean, fraction, positive
 
 _fraction = fraction
 _positive = positive
@@ -95,7 +95,11 @@ class ExecutionSpec:
     kv_paged: bool                          # KV Cache 是否分页管理
     kv_page_tokens: int                     # KV Cache 每页的 token 数
 
-    # ── 5. 可选：GEMM 形状感知效率表 ─────────────────────────────────────
+    # ── 5. Runtime allocation boundary ──────────────────────────────────
+    runtime_framework: str                   # portable | vllm
+    runtime_max_num_batched_tokens: int | None
+
+    # ── 6. 可选：GEMM 形状感知效率表 ─────────────────────────────────────
     #   [[rows, efficiency], ...]，按 GEMM 的 M 维在 log2 域插值；
     #   配置后对 gemm 类算子覆盖 Prefill/Decode 常数效率，未配置时回退常数。
     gemm_efficiency_by_rows: tuple[tuple[int, float], ...] | None = None
@@ -107,6 +111,7 @@ class ExecutionSpec:
         overlap = data.get("overlap", {})
         fusion = data.get("fusion", {})
         memory = data.get("memory", {})
+        runtime = data.get("runtime", {})
 
         rows_table = efficiencies.get("gemm_by_rows")
         parsed_table: tuple[tuple[int, float], ...] | None = None
@@ -153,14 +158,19 @@ class ExecutionSpec:
             ),
             ep_overlap_rho=float(overlap.get("ep_interpolation_rho", 1.0)),
             # 3. 融合开关
-            flash_attention=bool(fusion.get("flash_attention", True)),
-            rope_kv_write_fused=bool(fusion.get("rope_kv_write", True)),
-            gated_mlp_fused=bool(fusion.get("gated_mlp", True)),
-            rmsnorm_linear_fused=bool(fusion.get("rmsnorm_linear", True)),
+            flash_attention=boolean("execution.fusion.flash_attention", fusion.get("flash_attention", True)),
+            rope_kv_write_fused=boolean("execution.fusion.rope_kv_write", fusion.get("rope_kv_write", True)),
+            gated_mlp_fused=boolean("execution.fusion.gated_mlp", fusion.get("gated_mlp", True)),
+            rmsnorm_linear_fused=boolean("execution.fusion.rmsnorm_linear", fusion.get("rmsnorm_linear", True)),
             # 4. KV 内存
-            kv_paged=bool(memory.get("kv_paged", True)),
+            kv_paged=boolean("execution.memory.kv_paged", memory.get("kv_paged", True)),
             kv_page_tokens=int(memory.get("kv_page_tokens", 16)),
-            # 5. 可选形状感知效率表
+            runtime_framework=str(runtime.get("framework", "portable")).lower(),
+            runtime_max_num_batched_tokens=(
+                int(runtime["max_num_batched_tokens"])
+                if runtime.get("max_num_batched_tokens") is not None else None
+            ),
+            # 6. 可选形状感知效率表
             gemm_efficiency_by_rows=parsed_table,
         )
 
@@ -189,4 +199,11 @@ class ExecutionSpec:
         # ── 校验：KV 分页 ────────────────────────────────────────────────
         if spec.kv_paged:
             _positive("execution.memory.kv_page_tokens", spec.kv_page_tokens)
+        if spec.runtime_framework not in {"portable", "vllm"}:
+            raise ValueError("execution.runtime.framework must be portable or vllm")
+        if spec.runtime_max_num_batched_tokens is not None:
+            _positive(
+                "execution.runtime.max_num_batched_tokens",
+                spec.runtime_max_num_batched_tokens,
+            )
         return spec
