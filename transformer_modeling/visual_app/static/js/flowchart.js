@@ -480,20 +480,17 @@ function syncSelection() {
 }
 
 /**
- * 替换算子类型：保留同名兼容参数，缺失参数取新算子默认值。
+ * 替换算子类型：使用目标算子的默认参数，避免同名字段跨算子语义漂移。
  */
 export function updateNodeType(nodeId, newType) {
     const hit = findNodeById(AppState.flowchart, nodeId);
     if (!hit) return null;
     const { node } = hit;
     const schema = AppState.operatorSchemas?.[newType];
-    const oldParams = node.params ?? {};
     const nextParams = {};
 
     for (const [key, spec] of Object.entries(schema?.params ?? {})) {
-        const previous = oldParams[key];
-        nextParams[key] = previous !== undefined && previous !== null
-            ? previous : defaultParam(newType, key, spec);
+        nextParams[key] = defaultParam(newType, key, spec);
     }
 
     const impls = schema?.implementations ?? [];

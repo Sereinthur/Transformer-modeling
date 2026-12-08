@@ -358,6 +358,9 @@ def flowchart_to_config(
 
     config = deepcopy(base_config_dict)
     config["schema_version"] = 3
+    # A flowchart serializes a concrete editable model, so it supersedes a
+    # scenario-only preset reference from an imported config.
+    config.pop("preset_id", None)
     model = deepcopy(config.get("model")) if isinstance(config.get("model"), dict) else {}
     prefixes: list[dict[str, Any]] = []
     patterns: list[dict[str, Any]] = []

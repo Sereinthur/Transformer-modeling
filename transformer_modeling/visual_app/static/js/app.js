@@ -13,13 +13,15 @@ import {
 import {
     LINEAR_LAYOUT_DEFAULTS, applyLinearLayoutOverrides, getLinearLayout, resetLinearLayout,
 } from './layout.js';
-import { initOperatorPanel, renderModelSettings, renderOperatorPanel } from './operator-panel.js';
+import { closeOperatorModals, initOperatorPanel, renderModelSettings, renderOperatorPanel } from './operator-panel.js';
 import { getSidebarConfig, initSidebar, loadFromConfig } from './sidebar.js';
 import { initResults, renderResults } from './results.js';
 
 /** 常用 DOM 引用 */
 const dom = {};
 let resultsStale = false;
+let configRevision = 0;
+let presetRequestRevision = 0;
 
 /* ------------------------------------------------ 布局参数持久化 */
 
@@ -171,22 +173,33 @@ function fillPresetOptions(presets) {
 
 /** 预设 → config → 流程图 */
 async function loadPreset(presetId) {
+    const requestRevision = ++presetRequestRevision;
+    configRevision += 1;
+    let loaded = false;
     await withLoading('解析模型预设…', async () => {
         const config = await resolvePreset(presetId);
-        applyConfig(config);
+        if (requestRevision !== presetRequestRevision) return;
+        closeOperatorModals();
+        // A model switch changes only the model graph. Keep the deployment
+        // environment the user is comparing it on: hardware, request shape,
+        // execution assumptions, and parallelism remain editable state.
+        const mergedConfig = applyConfig(config, getSidebarConfig());
         AppState.currentPresetId = presetId;
         if (dom.presetSelect.value !== presetId) dom.presetSelect.value = presetId;
         const preset = AppState.presets.find((item) => item.id === presetId);
         const summary = presetSummary(preset);
         dom.presetDesc.textContent = summary;
         dom.presetDesc.title = summary;
-        const flowchart = await configToFlowchart(config);
+        const flowchart = await configToFlowchart(mergedConfig);
+        if (requestRevision !== presetRequestRevision) return;
         renderFlowchart(flowchart);
         renderModelInfo(flowchart.model_info);
         renderOperatorPanel(null);
         AppState.selectedNode = null;
         clearResults();
+        loaded = true;
     });
+    if (!loaded) return;
     // 预设自带的未建模特性提示，直接透传给用户，避免误读估算精度。
     const warnings = AppState.presetWarnings ?? [];
     if (warnings.length) {
@@ -194,10 +207,13 @@ async function loadPreset(presetId) {
     }
 }
 
-/** 把完整 config 落到状态与左侧栏 */
-function applyConfig(config) {
-    AppState.baseConfig = config;
-    loadFromConfig(config);
+/** 把完整 config 落到状态与左侧栏；可保留既有运行环境。 */
+function applyConfig(config, runtimeConfig = null) {
+    const hasRuntime = runtimeConfig && Object.keys(runtimeConfig).length > 0;
+    const merged = hasRuntime ? { ...config, ...runtimeConfig } : config;
+    AppState.baseConfig = merged;
+    loadFromConfig(merged);
+    return merged;
 }
 
 /** 顶部模型概况条 */
@@ -279,6 +295,7 @@ async function buildConfig() {
     };
     const config = await flowchartToConfig(AppState.flowchart, base);
     AppState.baseConfig = config;
+    loadFromConfig(config);
     return config;
 }
 
@@ -289,15 +306,20 @@ async function compute() {
         return;
     }
     try {
+        const revision = configRevision;
+        let committed = false;
         await withLoading('求解中…', async () => {
             const config = await buildConfig();
             const results = await runEstimate(config);
+            if (revision !== configRevision) return;
             AppState.results = results;
             renderResults(results);
             setResultsCollapsed(false);
             markStale(false);
             Bus.emit(EVENTS.RESULTS_READY, results);
+            committed = true;
         });
+        if (!committed) return;
         const feasible = AppState.results?.capacity?.capacity_feasible
             ?? AppState.results?.validity?.capacity_feasible;
         if (feasible === false) {
@@ -329,6 +351,8 @@ async function importConfigFile(file) {
         const text = await file.text();
         const config = JSON.parse(text);
         await withLoading('导入配置…', async () => {
+            presetRequestRevision += 1;
+            closeOperatorModals();
             applyConfig(config);
             const flowchart = await configToFlowchart(config);
             renderFlowchart(flowchart);
@@ -495,10 +519,12 @@ function bindLayoutPanel() {
 function bindBus() {
     Bus.on(EVENTS.TOAST, ({ type, message }) => toast(type ?? 'info', message));
     Bus.on(EVENTS.FLOWCHART_CHANGED, () => {
+        configRevision += 1;
         renderModelInfo(AppState.flowchart?.model_info);
         markStale(true);
     });
     Bus.on(EVENTS.CONFIG_CHANGED, ({ path } = {}) => {
+        configRevision += 1;
         markStale(true);
     });
     Bus.on(EVENTS.VIEW_CHANGED, ({ scale }) => {

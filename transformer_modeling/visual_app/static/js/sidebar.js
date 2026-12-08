@@ -18,6 +18,74 @@ import {
 
 const TABS = ['hardware', 'serving', 'execution', 'parallelism'];
 
+// Public dense-peak specifications. Values are intentionally not calibrated
+// measurements: execution efficiencies model the implementation discount.
+const HARDWARE_PROFILES = [
+    {
+        id: 'nvidia-a100-sxm-80gb', label: 'NVIDIA A100 SXM4 80GB',
+        hardware: profileHardware('NVIDIA_A100_SXM4_80GB', {
+            fp16: 312, bf16: 312, memoryGB: 80, memoryTBPS: 2.039, interconnectGBPS: 600, memoryType: 'HBM2e',
+        }),
+    },
+    {
+        id: 'nvidia-l40s-48gb', label: 'NVIDIA L40S 48GB',
+        hardware: profileHardware('NVIDIA_L40S_48GB', {
+            fp16: 362, bf16: 362, fp8: 733, memoryGB: 48, memoryTBPS: 0.864, interconnectGBPS: 64, memoryType: 'GDDR6',
+        }, 'bus'),
+    },
+    {
+        id: 'nvidia-h100-sxm-80gb', label: 'NVIDIA H100 SXM 80GB',
+        hardware: profileHardware('NVIDIA_H100_SXM_80GB', {
+            fp16: 989, bf16: 989, fp8: 1979, memoryGB: 80, memoryTBPS: 3.35, interconnectGBPS: 900, memoryType: 'HBM3',
+        }),
+    },
+    {
+        id: 'nvidia-h200-sxm-141gb', label: 'NVIDIA H200 SXM 141GB',
+        hardware: profileHardware('NVIDIA_H200_SXM_141GB', {
+            fp16: 989, bf16: 989, fp8: 1979, memoryGB: 141, memoryTBPS: 4.8, interconnectGBPS: 900, memoryType: 'HBM3e',
+        }),
+    },
+    {
+        id: 'nvidia-b200-hgx-180gb', label: 'NVIDIA B200 HGX 180GB',
+        hardware: profileHardware('NVIDIA_B200_HGX_180GB', {
+            fp16: 2250, bf16: 2250, fp8: 4500, mxfp8: 4500, mxfp4: 9000,
+            memoryGB: 180, memoryTBPS: 7.7, interconnectGBPS: 1800, memoryType: 'HBM3e',
+        }),
+    },
+    {
+        id: 'amd-mi300x-oam-192gb', label: 'AMD Instinct MI300X OAM 192GB',
+        hardware: profileHardware('AMD_MI300X_OAM_192GB', {
+            fp16: 1307.4, bf16: 1307.4, fp8: 2614.9,
+            memoryGB: 192, memoryTBPS: 5.3, interconnectGBPS: 128, memoryType: 'HBM3',
+        }, 'crossbar'),
+    },
+];
+
+function profileHardware(name, values, topology = 'crossbar') {
+    const throughput = {};
+    for (const [dtype, tops] of Object.entries(values)) {
+        if (!dtype.endsWith('8') && !dtype.endsWith('4') && dtype !== 'fp16' && dtype !== 'bf16') continue;
+        throughput[`${dtype}_dense_ops_per_second`] = tops * UNITS.TOPS;
+    }
+    return {
+        name,
+        device_count: 1,
+        compute: { throughput, matrix_tile: { m: 16, n: 16, k: 32 } },
+        device_memory: {
+            type: values.memoryType,
+            capacity_bytes: values.memoryGB * UNITS.GB,
+            peak_bandwidth_bytes_per_second: values.memoryTBPS * UNITS.TBPS,
+            reserved_capacity_bytes: Math.min(20, values.memoryGB * 0.1) * UNITS.GB,
+        },
+        runtime: { kernel_launch_latency_seconds: 5 * UNITS.US },
+        interconnect: {
+            topology,
+            effective_channel_bandwidth_bytes_per_second: values.interconnectGBPS * UNITS.GBPS,
+            collective_step_latency_seconds: 2 * UNITS.US,
+        },
+    };
+}
+
 /* ---------------------------------------------------------------- 字段描述表 */
 
 /**
@@ -32,52 +100,60 @@ const FIELD_GROUPS = {
         {
             title: '芯片与算力',
             fields: [
-                { path: 'hardware.name', label: '芯片名称', type: 'text', fallback: 'custom-accelerator' },
+                {
+                    type: 'hardware_profile', label: '加速器型号',
+                    hint: '选择后填入公开 datasheet 稠密峰值；继续编辑任一硬件字段会切换为“自定义”。',
+                },
                 {
                     path: 'hardware.device_count', label: '设备数量', type: 'int', min: 1, fallback: 1,
-                    hint: '必须等于 TP × EP × PP，否则后端会报错',
+                    hint: '编辑 TP、EP 或 PP 时自动同步为 TP × EP × PP',
                 },
                 {
                     path: 'hardware.compute.throughput.fp16_dense_ops_per_second',
                     label: 'FP16 稠密算力', type: 'float', unit: 'TOPS',
-                    factor: UNITS.TOPS, min: 0, step: 1, fallback: 100 * UNITS.TOPS,
+                    factor: UNITS.TOPS, min: 0, step: 1, fallback: 2250 * UNITS.TOPS,
                 },
                 {
                     path: 'hardware.compute.throughput.bf16_dense_ops_per_second',
-                    label: 'BF16 dense throughput', type: 'float', unit: 'TOPS',
-                    factor: UNITS.TOPS, min: 0, step: 1, fallback: 100 * UNITS.TOPS,
+                    label: 'BF16 稠密算力', type: 'float', unit: 'TOPS',
+                    factor: UNITS.TOPS, min: 0, step: 1, fallback: 2250 * UNITS.TOPS,
                 },
                 {
                     path: 'hardware.compute.throughput.fp8_dense_ops_per_second',
-                    label: 'FP8 dense throughput', type: 'float', unit: 'TOPS',
-                    factor: UNITS.TOPS, min: 0, step: 1, fallback: 200 * UNITS.TOPS,
+                    label: 'FP8 稠密算力', type: 'float', unit: 'TOPS',
+                    factor: UNITS.TOPS, min: 0, step: 1, fallback: 4500 * UNITS.TOPS,
                 },
                 {
-                    path: 'hardware.compute.throughput.mxfp4_mxfp8_ops_per_second',
-                    label: 'MXFP4 / MXFP8 throughput', type: 'float', unit: 'TOPS',
-                    factor: UNITS.TOPS, min: 0, step: 1, fallback: 400 * UNITS.TOPS,
-                    hint: 'Used by MXFP4 experts and MXFP8 work items; replace the placeholder with a measured or datasheet value.',
+                    path: 'hardware.compute.throughput.mxfp8_dense_ops_per_second',
+                    label: 'MXFP8 稠密算力', type: 'float', unit: 'TOPS',
+                    factor: UNITS.TOPS, min: 0, step: 1, fallback: 4500 * UNITS.TOPS,
+                },
+                {
+                    path: 'hardware.compute.throughput.mxfp4_dense_ops_per_second',
+                    label: 'MXFP4 稠密算力', type: 'float', unit: 'TOPS',
+                    factor: UNITS.TOPS, min: 0, step: 1, fallback: 9000 * UNITS.TOPS,
+                    hint: '应填写芯片 datasheet 的稠密峰值，不使用结构化稀疏宣传口径。',
                 },
             ],
         },
         {
-            title: '显存 (HBM)',
+            title: '设备显存',
             fields: [
                 {
                     path: 'hardware.device_memory.capacity_bytes',
-                    label: 'HBM 容量', type: 'float', unit: 'GB',
-                    factor: UNITS.GB, min: 0, step: 1, fallback: 80 * UNITS.GB,
+                    label: '显存容量', type: 'float', unit: 'GB',
+                    factor: UNITS.GB, min: 0, step: 1, fallback: 180 * UNITS.GB,
                     hint: '1 GB = 1024³ bytes',
                 },
                 {
                     path: 'hardware.device_memory.peak_bandwidth_bytes_per_second',
-                    label: 'HBM 峰值带宽', type: 'float', unit: 'TB/s',
-                    factor: UNITS.TBPS, min: 0, step: 0.1, fallback: 2 * UNITS.TBPS,
+                    label: '显存峰值带宽', type: 'float', unit: 'TB/s',
+                    factor: UNITS.TBPS, min: 0, step: 0.1, fallback: 7.7 * UNITS.TBPS,
                 },
                 {
                     path: 'hardware.device_memory.reserved_capacity_bytes',
                     label: '运行时预留', type: 'float', unit: 'GB',
-                    factor: UNITS.GB, min: 0, step: 0.5, fallback: UNITS.GB,
+                    factor: UNITS.GB, min: 0, step: 0.5, fallback: 20 * UNITS.GB,
                     hint: '框架 / 上下文占用，不参与权重与 KV 分配',
                 },
             ],
@@ -97,7 +173,7 @@ const FIELD_GROUPS = {
                 {
                     path: 'hardware.interconnect.effective_channel_bandwidth_bytes_per_second',
                     label: '互联有效带宽', type: 'float', unit: 'GB/s',
-                    factor: UNITS.GBPS, min: 0, step: 1, fallback: 100 * UNITS.GBPS,
+                    factor: UNITS.GBPS, min: 0, step: 1, fallback: 900 * UNITS.GBPS,
                 },
                 {
                     path: 'hardware.interconnect.collective_step_latency_seconds',
@@ -146,7 +222,7 @@ const FIELD_GROUPS = {
                 {
                     path: 'execution.overlap.interpolation_rho', label: '重叠系数 ρ', type: 'range',
                     min: 0, max: 1, step: 0.05, fallback: 0.1,
-                    hint: '0 = 完全串行，1 = 完全重叠',
+                    hint: '0 = 完全重叠（取 max），1 = 完全串行（取 sum）',
                 },
                 { path: 'execution.overlap.tp_interpolation_rho', label: 'TP 重叠系数', type: 'range', min: 0, max: 1, step: 0.05, fallback: 1 },
                 { path: 'execution.overlap.prefill_tp_interpolation_rho', label: 'Prefill TP 重叠', type: 'range', min: 0, max: 1, step: 0.05, fallback: 0.5 },
@@ -209,7 +285,7 @@ const TAB_HINTS = {
     hardware: '硬件规格直接决定算力与带宽上限；单位已换算为工程常用口径。',
     serving: '请求形状决定 prefill / decode 的工作量与 KV 缓存占用。',
     execution: '融合、重叠与效率系数刻画真实执行相对理论峰值的折扣。',
-    parallelism: '并行切分影响单卡权重、KV 分片与通信开销；设备数量需等于 TP × EP × PP。',
+    parallelism: '并行切分影响单卡权重、KV 分片与通信开销；修改 TP、EP 或 PP 会自动同步设备数量。',
 };
 
 /* ---------------------------------------------------------------- 模块状态 */
@@ -304,6 +380,21 @@ function buildAccordion(group, open) {
 
 /** 按字段描述创建对应控件，change 时写回 AppState.sidebarConfig */
 function buildField(field) {
+    if (field.type === 'hardware_profile') {
+        const profile = selectedHardwareProfile();
+        return buildSelectRow({
+            label: field.label,
+            hint: field.hint,
+            code: 'profile_id',
+            value: profile?.id ?? 'custom',
+            options: [
+                { value: 'custom', label: '自定义硬件' },
+                ...HARDWARE_PROFILES.map(({ id, label }) => ({ value: id, label })),
+            ],
+            onChange: applyHardwareProfile,
+        });
+    }
+
     const factor = field.factor ?? 1;
     const raw = readRaw(field);
     const common = {
@@ -397,7 +488,58 @@ function writeRaw(field, rawValue) {
         if (alt !== undefined && (typeof alt !== 'object' || alt === null)) targetPath = field.altPath;
     }
     setPath(config, targetPath, rawValue);
-    Bus.emit(EVENTS.CONFIG_CHANGED, { path: targetPath, value: rawValue });
+    if (targetPath.startsWith('hardware.') && targetPath !== 'hardware.device_count') {
+        config.hardware.profile_id = 'custom';
+    }
+    const deviceCount = syncDeviceCountForParallelism(config, targetPath);
+    Bus.emit(EVENTS.CONFIG_CHANGED, { path: targetPath, value: rawValue, deviceCount });
+}
+
+function syncDeviceCountForParallelism(config, targetPath) {
+    if (![
+        'parallelism.tensor_parallel',
+        'parallelism.expert_parallel',
+        'parallelism.pipeline_parallel',
+    ].includes(targetPath)) {
+        return null;
+    }
+    const parallelism = config.parallelism ?? {};
+    const count = [
+        parallelism.tensor_parallel,
+        parallelism.expert_parallel,
+        parallelism.pipeline_parallel,
+    ].reduce((product, value) => {
+        const degree = Number(value);
+        return product * (Number.isInteger(degree) && degree > 0 ? degree : 1);
+    }, 1);
+    setPath(config, 'hardware.device_count', count);
+    return count;
+}
+
+function selectedHardwareProfile() {
+    const profileId = AppState.sidebarConfig?.hardware?.profile_id;
+    return HARDWARE_PROFILES.find((profile) => profile.id === profileId);
+}
+
+function applyHardwareProfile(profileId) {
+    if (profileId === 'custom') return;
+    const profile = HARDWARE_PROFILES.find((item) => item.id === profileId);
+    if (!profile) return;
+    const previous = AppState.sidebarConfig?.hardware ?? {};
+    const deviceCount = previous.device_count ?? 1;
+    AppState.sidebarConfig.hardware = deepClone(profile.hardware);
+    AppState.sidebarConfig.hardware.device_count = deviceCount;
+    for (const key of [
+        'pipeline_effective_bandwidth_bytes_per_second',
+        'pipeline_transfer_latency_seconds',
+    ]) {
+        if (previous.interconnect?.[key] != null) {
+            AppState.sidebarConfig.hardware.interconnect[key] = previous.interconnect[key];
+        }
+    }
+    AppState.sidebarConfig.hardware.profile_id = profile.id;
+    Bus.emit(EVENTS.CONFIG_CHANGED, { path: 'hardware', value: deepClone(AppState.sidebarConfig.hardware) });
+    render();
 }
 
 /** 取路径末段作为字段代码展示 */

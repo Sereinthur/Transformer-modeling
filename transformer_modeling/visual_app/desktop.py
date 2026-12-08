@@ -3,12 +3,22 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 from urllib.request import urlopen
 
 from .server import start_local_server
 
 
 WINDOW_TITLE = "Transformer Modeling"
+
+
+def _show_startup_error(message: str) -> None:
+    """A windowed PyInstaller build has no console for startup diagnostics."""
+
+    try:
+        ctypes.windll.user32.MessageBoxW(None, message, WINDOW_TITLE, 0x10)
+    except (AttributeError, OSError):
+        pass
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -22,9 +32,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         import webview
     except ModuleNotFoundError as exc:
-        raise SystemExit(
-            "桌面界面依赖未安装。请运行: pip install -e .[desktop]"
-        ) from exc
+        message = "桌面界面依赖未安装。请运行: pip install -e .[desktop]"
+        _show_startup_error(message)
+        raise SystemExit(message) from exc
 
     server, url = start_local_server()
     try:
@@ -47,10 +57,12 @@ def main(argv: list[str] | None = None) -> int:
         # legacy renderer that can show an empty document for ES modules.
         webview.start(gui="edgechromium", debug=args.debug)
     except Exception as exc:
-        raise SystemExit(
+        message = (
             "Unable to open the desktop interface. Install Microsoft Edge WebView2 Runtime "
             f"and retry. Details: {exc}"
-        ) from exc
+        )
+        _show_startup_error(message)
+        raise SystemExit(message) from exc
     finally:
         server.shutdown()
         server.server_close()

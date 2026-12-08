@@ -15,6 +15,7 @@ import {
 let bodyEl = null;
 let tagEl = null;
 let fieldControlCounter = 0;
+let dismissActiveModal = null;
 
 /** 初始化面板，订阅节点选中 / 算子替换事件 */
 export function initOperatorPanel(container, tagContainer) {
@@ -204,7 +205,7 @@ export function renderModelSettings() {
     };
     const labels = {
         weight: '默认权重精度', activation: '激活精度', kv_cache: '默认 KV Cache 精度',
-        accumulation: '累加精度', logits: 'Logits 精度', state: '状态精度',
+        accumulation: '累加精度（当前仅记录）', logits: 'Logits 精度', state: '状态精度',
     };
     for (const key of Object.keys(choices)) {
         precision.appendChild(buildSelectRow({
@@ -229,16 +230,16 @@ export function renderModelSettings() {
             },
         }),
         buildNumberRow({
-            label: '每块 Scale 字节数', value: Number(quantization.scale_bytes ?? 1), min: 0, step: 1,
+            label: '每块 Scale 字节数', value: Number(quantization.scale_bytes ?? 1), min: 1, step: 1,
             code: 'model.quantization.scale_bytes',
             onChange: (value) => {
-                updateModelInfo({ quantization: { ...quantization, scale_bytes: Math.max(0, Math.round(value)) } });
+                updateModelInfo({ quantization: { ...quantization, scale_bytes: Math.max(1, Math.round(value)) } });
                 renderModelSettings();
             },
         }),
     );
 
-    const hint = hintEl('这里是模型的唯一全局编辑入口；单个算子仍可在自身参数中覆盖权重或 KV Cache 精度。');
+    const hint = hintEl('这里是模型的唯一全局编辑入口；单个算子仍可在自身参数中覆盖权重或 KV Cache 精度。累加精度会导出和展示，但当前 Roofline 公式不单独区分它。');
     bodyEl.append(dimensions, precision, quantizationSection, hint);
 }
 
@@ -692,13 +693,13 @@ function formatRange(value) {
 
 /* ---------------------------------------------------------------- 替换 / 插入弹窗 */
 
-/** 弹出已注册算子列表；层内节点可跨类别替换，后端负责参数校验。 */
+/** 弹出已注册算子列表；替换后使用目标算子默认参数。 */
 export function openReplaceModal(node) {
     if (!node || node.type === 'layer_group') return;
     const candidates = candidateOperators(node);
     openOperatorPicker({
         title: '更换算子',
-        subtitle: `当前为 ${node.label ?? node.type}。兼容的同名参数会保留，其余使用适配当前模型尺寸的默认值。`,
+        subtitle: `当前为 ${node.label ?? node.type}。替换后将使用适配当前模型尺寸的默认参数。`,
         candidates,
         emptyHint: '没有可替换的已注册算子。',
         buildCard: (item, dismiss) => buildOperatorCard(item, node, dismiss),
@@ -742,6 +743,7 @@ export function openInsertPicker({ groupId, afterOperationId = null }) {
 function openOperatorPicker({ title, subtitle, candidates, emptyHint, buildCard, footerHint = '' }) {
     const root = document.getElementById('modal-root');
     if (!root) return;
+    closeOperatorModals();
 
     const backdrop = document.createElement('div');
     backdrop.className = 'modal-backdrop';
@@ -788,6 +790,7 @@ function openOperatorPicker({ title, subtitle, candidates, emptyHint, buildCard,
         backdrop.classList.add('is-leaving');
         setTimeout(() => backdrop.remove(), 140);
         document.removeEventListener('keydown', onKey);
+        if (dismissActiveModal === dismiss) dismissActiveModal = null;
     };
     const onKey = (event) => {
         if (event.key === 'Escape') dismiss();
@@ -804,8 +807,18 @@ function openOperatorPicker({ title, subtitle, candidates, emptyHint, buildCard,
     if (footerHint) modal.appendChild(hintEl(footerHint));
     backdrop.appendChild(modal);
     root.appendChild(backdrop);
+    dismissActiveModal = dismiss;
     renderList();
     search.focus();
+}
+
+/** Model switches and imports must invalidate pickers bound to old node IDs. */
+export function closeOperatorModals() {
+    if (dismissActiveModal) {
+        dismissActiveModal();
+        return;
+    }
+    document.getElementById('modal-root')?.replaceChildren();
 }
 
 /** 单个候选算子卡片 */

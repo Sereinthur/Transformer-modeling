@@ -23,11 +23,13 @@ layer operators: Norm | Attention | MoE | Residual | AttnRes | mHC
 - Embedding、LM Head、Sampling 和显式 `unmodeled` 算子。
 - TP、连续层 PP、MoE 简化 EP，以及 Ring、Bus、Crossbar、2D Mesh 通信公式。
 - `rmsnorm_linear`、`rope_kv_write` 融合开关影响流量与 kernel 计量；`kv_paged` 按页粒度取整 KV 容量。
-- 容量不足时仍返回 TTFT、TPOT 和吞吐，并标记为理论性能。
+- 容量不足时仍返回设备侧 TTFT、TPOT 和吞吐，并标记为理论性能。
 - 可视化建模器是唯一网页入口，可直接编辑模型、芯片、请求、经验效率、并行参数和层内有序算子。
 - Qwen、Llama、MoE、Kimi K3与DeepSeek-V4官方文本主干对齐预设；预设只生成算子组合，近似性能公式另行标注置信度。
 
-暂不包含 CP、DP 模型并行、CPU/NVMe Offload、热点专家、网络拥塞、离散事件调度、服务排队和尾延迟。
+暂不包含 CP、DP 模型并行、CPU/NVMe Offload、热点专家、网络拥塞、离散事件调度、服务排队和尾延迟。`performance.first_token.prefill_device_ttft_seconds` 是请求进入首个 PP 微批后，到 Prefill 设备完成首 token 采样的时延；不包括排队、请求解析、tokenization、网络响应和 P/D 交接。`performance.prefill_batch_makespan_seconds` 是整个固定 batch 的 Prefill 完成时间，两者在 PP 多微批时不同。P/D 分离当前只建模单个 Prefill 与 Decode 副本及其交接；多副本资源池需要单独部署模型，不能仅通过 replicas 字段放大吞吐。
+
+P/D 分离时，`pd_disaggregation.handoff_visible_seconds` 单独给出 Prefill 完成后状态交接增加的可见时间；当前不把它伪装为单一的端到端 TTFT。`payload_bytes_per_request` 是一个请求跨全部 PP Stage 的 sequence state 总量，不是某个 rank 的本地字节数。
 
 ## 桌面应用
 
@@ -51,6 +53,10 @@ Windows 用户双击 `start_visual_app.bat`。首次运行会创建项目内 `.v
 界面右上角的 `导入` / `导出` 用于保存和恢复完整建模配置：`导出` 将当前模型结构、硬件、
 请求和并行参数写成 JSON 文件；`导入` 从此前导出的 JSON 恢复这些设置，不会上传数据或访问网络。
 
+硬件页可选择 A100、L40S、H100、H200、B200 或 MI300X 档案。档案填入公开的单卡稠密峰值、
+显存和互联规格；它们不是实测或校准数据。选择后仍可修改所有硬件字段，修改会标记为自定义硬件，
+设备数量则保持为部署参数，不改变所选档案。
+
 模型页包含 Prefix、循环 Pattern 与 Suffix 的有序算子编辑器。每个层段可设置重复次数；每个算子均可插入、删除、移动、替换并独立编辑参数。KDA、MLA、AttnRes、mHC、MoE 与 MXFP 参数不依赖具体模型预设。
 
 开发者可将程序打包为 Windows 可执行文件：
@@ -61,8 +67,9 @@ python scripts/build_desktop.py
 ```
 
 输出为 `dist/TransformerModeling/TransformerModeling.exe`，其中包含界面静态资源和示例配置。
-将整个 `dist/TransformerModeling/` 目录发给其他 Windows 用户即可运行，无需预装 Python；
-系统需要 Microsoft Edge WebView2 Runtime（Windows 11 通常已内置）。
+将整个 `dist/TransformerModeling/` 目录发给其他 **64 位 Windows** 用户即可运行，无需预装 Python；
+不要只发送 `TransformerModeling.exe`，它依赖同目录的 `_internal/`。系统需要 Microsoft Edge WebView2 Runtime
+（Windows 11 通常已内置）；缺失时程序会弹窗提示安装。
 
 示例中的效率系数是依据公开评测资料约束校准的保守经验初值。公开资料提供的是端到端吞吐、TTFT、TPOT和容量分解，不能唯一反解单个算子的效率，因此这些数值不是实测真值：Dense示例使用`0.65/0.20`的Prefill/Decode GEMM效率、`0.50/0.15`的Attention效率、`0.15`的向量效率和`0.75`的HBM效率；MoE与KDA/MLA示例使用更保守的初值。用户应按硬件、框架、精度和Shape继续调整。
 
@@ -236,9 +243,10 @@ MXFP4/MXFP8按可配置 block scale 计量：
 Bytes = ceil(N / block_size) × (block_size × bits/8 + scale_bytes)
 ```
 
-性能估算要求硬件提供对应的 `mxfp4_mxfp8_ops_per_second`，不会借用 INT4 吞吐。
+性能估算要求硬件提供对应精度的稠密峰值，例如 `mxfp4_dense_ops_per_second` 或
+`mxfp8_dense_ops_per_second`；不会借用 INT4 吞吐。
 
-权重精度可以按算子甚至按组件覆盖：算子级 `weight_dtype`，MoE 另有 `routed_expert_weight_dtype` 与 `shared_expert_weight_dtype`，缺省逐级回落到 `dtype.weight`。它既改变权重字节数（容量与 HBM 流量），也会写入对应 `WorkItem.compute_dtype`，由 Roofline 按 BF16/FP16、FP8 或 MXFP4/MXFP8 选择硬件吞吐；缺少对应吞吐时会标记为模型默认吞吐回退。容量结果的每个 Stage 会给出 `weights_by_dtype`，按精度分桶列出权重字节。
+权重精度可以按算子甚至按组件覆盖：算子级 `weight_dtype`，MoE 另有 `routed_expert_weight_dtype` 与 `shared_expert_weight_dtype`，缺省逐级回落到 `dtype.weight`。它既改变权重字节数（容量与 HBM 流量），也会写入对应 `WorkItem.compute_dtype`，由 Roofline 按 BF16/FP16、FP8、MXFP8 或 MXFP4 选择硬件稠密峰值；缺少对应吞吐时会标记为模型默认吞吐回退。容量结果的每个 Stage 会给出 `weights_by_dtype`，按精度分桶列出权重字节。
 
 ## 并行模型
 
@@ -250,7 +258,7 @@ DeviceCount = TP × EP × PP
 
 TP规则由算子声明。标准 Attention 和 Gated FFN采用 Column/Row Parallel，并在输出加入 All-Reduce；LM Head按词表分片并在采样前 All-Gather。
 
-PP按完整 Transformer 层连续切分，默认用当前请求下的 Prefill+Decode估算成本做近似均衡；也可以通过 `pipeline_stage_boundaries` 提供 `PP-1` 个累计层边界。Stage间传输 hidden activation；发送占用互联而非算力，可与本 Stage 下一个微批的计算重叠。Decode 的稳态吞吐按流水稳态间隔（瓶颈 Stage 或链路）报告，可见 TPOT 仍按完整 makespan 报告。
+PP按完整 Transformer 层连续切分，默认用当前请求下的 Prefill+Decode估算成本做近似均衡；也可以通过 `pipeline_stage_boundaries` 提供 `PP-1` 个累计层边界。Stage间传输 hidden activation；发送占用互联而非算力，可与本 Stage 下一个微批的计算重叠。Prefill 设备 TTFT 取首个微批穿过所有 Stage 的时延，Prefill 整批完成时间单独报告为 makespan。Decode 同时报告请求级平均 token 间隔和流水服务级速率，前者不能当作连续批处理吞吐。
 
 EP只作用于MoE：
 

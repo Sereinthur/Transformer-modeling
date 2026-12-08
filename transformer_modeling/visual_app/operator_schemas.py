@@ -72,6 +72,12 @@ _CSA_PARAMS: dict[str, Any] = {
     "shared_kv_projection": {"type": "bool", "default": True, "label": "K/V共享投影", "required": False},
     "attention_sink": {"type": "bool", "default": False, "label": "Attention Sink", "required": False},
     "kv_cache_dtype": _kv_cache_dtype(),
+    "cache_nope_dim": {"type": "int", "min": 0, "default": 0, "label": "Cache NoPE维度", "required": False},
+    "cache_rope_dim": {"type": "int", "min": 0, "default": 0, "label": "Cache RoPE维度", "required": False},
+    "cache_nope_format": {"type": "enum", "choices": ["", "plain", "fp8_scale_per_128", "mxfp4_scale_per_32"], "default": "", "label": "NoPE Cache物理布局", "required": False},
+    "cache_nope_dtype": _kv_cache_dtype(),
+    "cache_rope_dtype": _kv_cache_dtype(),
+    "indexer_cache_format": {"type": "enum", "choices": ["", "plain", "fp8_scale_per_128", "mxfp4_scale_per_32"], "default": "", "label": "Indexer K物理布局", "required": False},
     "weight_dtype": _weight_dtype(),
 }
 
@@ -136,7 +142,10 @@ OPERATOR_SCHEMAS: dict[str, dict[str, Any]] = {
             "block_size": {"type": "int", "min": 1, "default": 12, "label": "每个Block层数", "required": False,
                            "hint": "Block数量由总层数向上取整得到"},
             "block_count": {"type": "int", "min": 1, "default": None, "label": "Block数量覆盖", "required": False,
-                            "hint": "通常留空；填写时必须与总层数/block_size一致"},
+                             "hint": "通常留空；填写时必须与总层数/block_size一致"},
+            "site": {"type": "enum", "choices": ["layer", "attention", "ffn"], "default": "layer",
+                     "label": "子层位置", "required": False,
+                     "hint": "attention/ffn 表示该子层后的 AttnRes；layer 保留旧的双子层聚合口径"},
         },
     },
     "mhc": {
@@ -198,12 +207,14 @@ OPERATOR_SCHEMAS: dict[str, dict[str, Any]] = {
             "attention_sink": {"type": "bool", "default": False, "label": "Attention Sink", "required": False},
             "kv_cache_dtype": _kv_cache_dtype(),
             "weight_dtype": _weight_dtype(),
+            "qk_norm_parameters": {"type": "int", "min": 0, "default": 0, "label": "Q/K Norm参数量", "required": False},
+            "indexer_norm_parameters": {"type": "int", "min": 0, "default": 0, "label": "Indexer Norm参数量", "required": False},
         },
     },
     "minimax_sparse_attention": {
         "slot": "attention",
         "chinese_name": "MiniMax Sparse Attention (MSA)",
-        "implementations": ["default", "block_sparse"],
+        "implementations": ["default", "block_sparse", "vllm_msa_sm100"],
         "params": {
             "query_heads": {"type": "int", "min": 1, "default": 64, "label": "Query头数", "required": True},
             "kv_heads": {"type": "int", "min": 1, "default": 4, "label": "KV头数", "required": True,
@@ -213,10 +224,12 @@ OPERATOR_SCHEMAS: dict[str, dict[str, Any]] = {
             "indexer_head_dim": {"type": "int", "min": 1, "default": 128, "label": "Indexer头维度", "required": True},
             "block_size": {"type": "int", "min": 1, "default": 128, "label": "KV block大小", "required": True},
             "topk_blocks": {"type": "int", "min": 1, "default": 16, "label": "选中block数", "required": True,
-                            "hint": "当前local block包含在该Top-K预算内"},
+                             "hint": "当前local block包含在该Top-K预算内"},
             "rope_dim": {"type": "int", "min": 0, "default": 64, "label": "Partial RoPE维度", "required": False},
             "kv_cache_dtype": _kv_cache_dtype(),
+            "indexer_kv_cache_dtype": _kv_cache_dtype(),
             "weight_dtype": _weight_dtype(),
+            "indexer_weight_dtype": _weight_dtype("Indexer weights精度"),
         },
         "description": "MiniMax M3的MSA：Indexer扫描独立Index-K cache，按128-token block max score选择Top-K块，再对命中块执行精确GQA Softmax Attention。",
     },
@@ -250,7 +263,7 @@ OPERATOR_SCHEMAS: dict[str, dict[str, Any]] = {
     "dsa_attention": {
         "slot": "attention",
         "chinese_name": "DSA",
-        "implementations": ["default", "mla_dsa"],
+        "implementations": ["default", "mla_dsa", "vllm_dsa_sparse_mla"],
         "params": {
             "query_heads": {"type": "int", "min": 1, "default": 64, "label": "Query头数", "required": True,
                             "hint": "必须能被TP整除"},
@@ -265,20 +278,21 @@ OPERATOR_SCHEMAS: dict[str, dict[str, Any]] = {
             "indexer_heads": {"type": "int", "min": 1, "default": 32, "label": "Indexer头数", "required": True},
             "indexer_head_dim": {"type": "int", "min": 1, "default": 128, "label": "Indexer头维度", "required": True},
             "index_topk": {"type": "int", "min": 1, "default": 2048, "label": "Token Top-K", "required": True,
-                           "hint": "DSA 在原始token粒度上选择的最大历史token数"},
+                            "hint": "DSA 在原始token粒度上选择的最大历史token数"},
+            "indexer_cache_format": {"type": "enum", "choices": ["fp8_scale_per_128", "mxfp4_scale_per_32", "plain"], "default": "fp8_scale_per_128", "label": "Indexer K存储布局", "required": False},
             "weight_dtype": _weight_dtype(),
         },
     },
     "csa_attention": {
         "slot": "attention",
         "chinese_name": "CSA压缩稀疏注意力",
-        "implementations": ["default", "compressed_kv"],
+        "implementations": ["default", "compressed_kv", "vllm_dsv4_flashmla", "vllm_dsv4_flashinfer"],
         "params": dict(_CSA_PARAMS),
     },
     "hca_attention": {
         "slot": "attention",
         "chinese_name": "HCA重度压缩注意力",
-        "implementations": ["default", "compressed_kv"],
+        "implementations": ["default", "compressed_kv", "vllm_dsv4_flashmla", "vllm_dsv4_flashinfer"],
         "params": dict(
             _CSA_PARAMS,
             compress_ratio=dict(_CSA_PARAMS["compress_ratio"], default=128),
@@ -334,6 +348,8 @@ OPERATOR_SCHEMAS: dict[str, dict[str, Any]] = {
                             "hint": "0表示专家在hidden域计算"},
             "routing": {"type": "enum", "choices": ["learned", "hash"], "default": "learned",
                         "label": "路由方式", "required": False},
+            "norm_topk_prob": {"type": "bool", "default": False, "label": "Top-K概率重归一化", "required": False,
+                              "hint": "Softmax Top-K 后对选中专家概率归一化"},
             "gate_activation": {"type": "enum", "choices": ["softmax", "sigmoid", "sqrtsoftplus"],
                                 "default": "softmax", "label": "打分函数", "required": False},
             "activation": {"type": "enum", "choices": ["swiglu", "gated", "situ", "gelu"], "default": "swiglu",
@@ -352,6 +368,11 @@ OPERATOR_SCHEMAS: dict[str, dict[str, Any]] = {
             "weight_dtype": _weight_dtype("Router/Latent权重精度"),
             "routed_expert_weight_dtype": _weight_dtype("路由专家权重精度"),
             "shared_expert_weight_dtype": _weight_dtype("共享专家权重精度"),
+            "latent_weight_dtype": _weight_dtype("Latent投影权重精度"),
+            "router_weight_dtype": _weight_dtype("Router权重精度"),
+            "router_bias_dtype": _weight_dtype("Router correction bias精度"),
+            "latent_norm": {"type": "bool", "default": False, "label": "Latent routed-expert RMSNorm", "required": False},
+            "router_correction_bias": {"type": "bool", "default": False, "label": "Router correction bias", "required": False},
         },
     },
     # ---------------- output ----------------
@@ -426,6 +447,10 @@ def schema_payload() -> dict[str, Any]:
         "weight_dtype": "model.dtype.weight",
         "routed_expert_weight_dtype": "model.dtype.weight",
         "shared_expert_weight_dtype": "model.dtype.weight",
+        "latent_weight_dtype": "model.dtype.weight",
+        "router_weight_dtype": "model.dtype.weight",
+        "router_bias_dtype": "model.dtype.weight",
+        "indexer_weight_dtype": "model.dtype.weight",
         "kv_cache_dtype": "model.dtype.kv_cache",
         "intermediate_size": "model.dimensions.intermediate_size",
         "vocab_size": "model.dimensions.padded_vocab_size",
@@ -441,6 +466,7 @@ def schema_payload() -> dict[str, Any]:
     }
     inheritance = {
         "weight_dtype", "routed_expert_weight_dtype", "shared_expert_weight_dtype",
+        "latent_weight_dtype", "router_weight_dtype", "router_bias_dtype", "indexer_weight_dtype",
         "kv_cache_dtype", "intermediate_size", "vocab_size", "embedding_dim",
     }
     for schema in operators.values():

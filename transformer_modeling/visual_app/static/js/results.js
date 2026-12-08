@@ -3,11 +3,12 @@
  *
  * 关键字段路径（后端 /api/estimate 实际结构）：
  *   capacity.capacity_feasible / available_bytes_per_rank
- *   capacity.per_stage[0].{weights_bytes, persistent_state_bytes, activations_peak_bytes, peak_total_bytes}
- *   performance.first_token.ttft_seconds
+ *   capacity.per_stage[0].{weights_bytes, sequence_state_bytes, runtime_reservation_bytes, peak_total_bytes}
+ *   performance.first_token.prefill_device_ttft_seconds
+ *   performance.prefill_batch_makespan_seconds
  *   performance.prefill.{latency_seconds, stages[].operators}
  *   performance.decode.{first_step, last_step, steps, total_latency_seconds, device_inter_token_interval}
- *   performance.throughput.{batch_average_output_tokens_per_second, steady_state_decode_output_tokens_per_second}
+ *   performance.throughput.{fixed_batch_average_output_tokens_per_second, pipeline_service_decode_output_tokens_per_second}
  *
  * 注意：decode 没有 latency_seconds，单步时延要从 first_step / last_step 里取；
  * 算子明细挂在各 PP Stage 下的 operators 数组，需要先展平。
@@ -45,22 +46,25 @@ export function renderResults(results) {
     const performance = data.performance ?? {};
 
     const weights = num(stage.weights_bytes);
-    const persistent = num(stage.persistent_state_bytes);
+    const sequenceState = num(stage.sequence_state_bytes ?? stage.persistent_state_bytes);
+    const runtimeReservation = num(stage.runtime_reservation_bytes) ?? 0;
+    const requestWorkspace = num(stage.request_workspace_declared_bytes) ?? 0;
     const activations = num(stage.activations_peak_bytes);
-    const total = num(stage.peak_total_bytes) ?? sum([weights, persistent, activations]);
+    const workspace = num(stage.combined_workspace_peak_bytes) ?? activations;
+    const total = num(stage.peak_total_bytes) ?? sum([weights, sequenceState, workspace, runtimeReservation]);
     const available = num(capacity.available_bytes_per_rank);
     const shortfall = num(capacity.capacity_shortfall_bytes) ?? 0;
     const feasible = capacity.capacity_feasible ?? data.validity?.capacity_feasible ?? (shortfall <= 0);
 
-    const ttft = num(getPath(data, 'performance.first_token.ttft_seconds'))
-        ?? num(getPath(data, 'performance.prefill.latency_seconds'));
-    // 稳态单步解码时延：优先取设备层面的 token 间隔，其次末步 / 首步。
-    const tpot = num(getPath(data, 'performance.decode.device_inter_token_interval'))
+    const ttft = num(getPath(data, 'performance.first_token.prefill_device_ttft_seconds'));
+    // 请求级平均单步解码时延，不能与流水服务间隔混为一谈。
+    const tpot = num(getPath(data, 'performance.decode.device_inter_token_interval.request_average_seconds'))
         ?? num(getPath(data, 'performance.decode.last_step.latency_seconds'))
         ?? num(getPath(data, 'performance.decode.first_step.latency_seconds'));
-    const throughput = num(getPath(data, 'performance.throughput.batch_average_output_tokens_per_second'));
-    const steady = num(getPath(data, 'performance.throughput.steady_state_decode_output_tokens_per_second'));
-    const completion = num(getPath(data, 'performance.request.completion_latency_seconds'));
+    const throughput = num(getPath(data, 'performance.throughput.fixed_batch_average_output_tokens_per_second'));
+    const pipelineService = num(getPath(data, 'performance.throughput.pipeline_service_decode_output_tokens_per_second'));
+    const requestDecode = num(getPath(data, 'performance.throughput.request_average_decode_output_tokens_per_second'));
+    const completion = num(getPath(data, 'performance.fixed_batch.completion_makespan_seconds'));
     const theoretical = data.validity?.performance_is_theoretical === true;
 
     bodyEl.appendChild(buildBanner({ feasible, theoretical, shortfall, model: data.model }));
@@ -74,34 +78,52 @@ export function renderResults(results) {
     const capCard = card('容量总览', stageLabel);
     capCard.appendChild(metricRow([
         metric('权重', bytesToGB(weights), 'GB', 'cap-weights'),
-        metric('KV / 持久状态', bytesToGB(persistent), 'GB', 'cap-kv'),
-        metric('激活峰值', bytesToGB(activations), 'GB', 'cap-act'),
+        metric('序列状态', bytesToGB(sequenceState), 'GB', 'cap-kv'),
+        metric('工作区峰值', bytesToGB(workspace), 'GB', 'cap-act'),
+        metric('Runtime预留', bytesToGB(runtimeReservation), 'GB', 'cap-act'),
         metric('峰值总计', bytesToGB(total), 'GB', 'cap-total'),
     ]));
-    capCard.appendChild(buildCapacityBar({ weights, persistent, activations, total, available }));
+    if (runtimeReservation || requestWorkspace) {
+        capCard.appendChild(kvList([
+            ['请求工作区声明', `${bytesToGB(requestWorkspace)} GB`],
+            ['Runtime静态预留', `${bytesToGB(runtimeReservation)} GB`],
+        ]));
+    }
+    capCard.appendChild(buildCapacityBar({ weights, persistent: sequenceState, activations: workspace + runtimeReservation, total, available }));
     capCard.appendChild(buildCapacityFooter({ total, available, shortfall, headroom: num(capacity.headroom_bytes), feasible }));
     grid.appendChild(capCard);
 
     /* --- 性能指标 --- */
-    const perfCard = card('性能指标', '端到端时延与吞吐');
+    const perfCard = card('性能指标', '设备侧与固定 batch 指标');
     perfCard.appendChild(metricRow([
-        metric('TTFT 首 token', secondsToMs(ttft), 'ms', 'perf-ttft'),
-        metric('TPOT 单步解码', secondsToMs(tpot), 'ms', 'perf-tpot'),
-        metric('输出吞吐', fixed(throughput, 1), 'tok/s', 'perf-tps'),
+        metric('Prefill 设备 TTFT', secondsToMs(ttft), 'ms', 'perf-ttft'),
+        metric('请求级平均 TPOT', secondsToMs(tpot), 'ms', 'perf-tpot'),
+        metric('固定 batch 平均速率', fixed(throughput, 1), 'tok/s', 'perf-tps'),
     ]));
     const extras = [];
-    const prefill = num(getPath(data, 'performance.prefill.latency_seconds'));
+    const prefill = num(getPath(data, 'performance.prefill_batch_makespan_seconds'))
+        ?? num(getPath(data, 'performance.prefill.latency_seconds'));
     const decodeTotal = num(getPath(data, 'performance.decode.total_latency_seconds'));
     const decodeSteps = num(getPath(data, 'performance.decode.steps'));
-    if (prefill != null) extras.push(['Prefill 时延', `${secondsToMs(prefill)} ms`]);
+    if (prefill != null) extras.push(['Prefill 整批完成', `${secondsToMs(prefill)} ms`]);
     if (decodeTotal != null) {
         extras.push(['Decode 总时延', decodeSteps != null
             ? `${fixed(decodeTotal, 3)} s（${decodeSteps} 步）`
             : `${fixed(decodeTotal, 3)} s`]);
     }
-    if (steady != null) extras.push(['稳态解码吞吐', `${fixed(steady, 1)} tok/s`]);
-    if (completion != null) extras.push(['请求完成时延', `${fixed(completion, 3)} s`]);
+    if (pipelineService != null) extras.push(['流水服务级 Decode 速率', `${fixed(pipelineService, 1)} tok/s`]);
+    if (requestDecode != null) extras.push(['请求级平均 Decode 速率', `${fixed(requestDecode, 1)} tok/s`]);
+    if (completion != null) extras.push(['固定 batch 完成时间', `${fixed(completion, 3)} s`]);
     if (extras.length) perfCard.appendChild(kvList(extras));
+    const resourceTimes = getPath(data, 'performance.prefill.resource_time_seconds');
+    if (resourceTimes) {
+        perfCard.appendChild(kvList([
+            ['Prefill 计算候选', `${secondsToMs(num(resourceTimes.compute_candidate))} ms`],
+            ['Prefill 显存候选', `${secondsToMs(num(resourceTimes.memory_candidate))} ms`],
+            ['TP / EP 通信', `${secondsToMs(num(resourceTimes.collective))} ms`],
+            ['PP 传输', `${secondsToMs(num(resourceTimes.pipeline_transfer))} ms`],
+        ]));
+    }
     grid.appendChild(perfCard);
 
     /* --- 模型概况 --- */
@@ -112,7 +134,7 @@ export function renderResults(results) {
             ['层数', data.model.layers ?? '—'],
             ['Hidden Size', data.model.hidden_size ?? '—'],
             ['已建模参数量', data.model.parameters != null ? compact(data.model.parameters) : '—'],
-            ['模型默认精度', `权重 ${data.model.weight_dtype ?? '—'} · 激活 ${data.model.activation_dtype ?? '—'} · KV ${data.model.kv_cache_dtype ?? '—'} · 状态 ${data.model.state_dtype ?? '—'}`],
+            ['模型默认精度', `权重 ${data.model.weight_dtype ?? '—'} · 激活 ${data.model.activation_dtype ?? '—'} · KV ${data.model.kv_cache_dtype ?? '—'} · 状态 ${data.model.state_dtype ?? '—'} · 累加 ${data.model.accumulation_dtype ?? '—'}`],
             ['结构精度', data.model.structure_accuracy ?? '—'],
             ['性能公式置信度', data.model.performance_formula_confidence ?? '—'],
         ];
@@ -168,9 +190,9 @@ function renderSummary({ feasible, total, available, ttft, tpot, throughput }) {
     if (!summaryEl) return;
     summaryEl.innerHTML = '';
     const items = [
-        ['TTFT', `${secondsToMs(ttft)} ms`],
-        ['TPOT', `${secondsToMs(tpot)} ms`],
-        ['吞吐', `${fixed(throughput, 1)} tok/s`],
+        ['Prefill TTFT', `${secondsToMs(ttft)} ms`],
+        ['平均 TPOT', `${secondsToMs(tpot)} ms`],
+        ['Batch 平均速率', `${fixed(throughput, 1)} tok/s`],
         ['显存', `${bytesToGB(total)} / ${bytesToGB(available)} GB`],
     ];
     for (const [key, value] of items) {
@@ -223,7 +245,7 @@ function buildCapacityBar({ weights, persistent, activations, total, available }
     const parts = [
         ['cap-weights', '权重', weights ?? 0],
         ['cap-kv', 'KV / 持久状态', persistent ?? 0],
-        ['cap-act', '激活', activations ?? 0],
+        ['cap-act', '工作区', activations ?? 0],
     ];
     const used = total ?? sum(parts.map((p) => p[2]));
     const scale = Math.max(used, available ?? 0) || 1;
@@ -366,14 +388,14 @@ const OP_COLUMNS = [
     },
     { label: '本卡参数', num: true, get: (row) => compact(getPath(row, 'capacity.local_parameters')) },
     {
-        label: '持久状态 (GB)', num: true,
+        label: '序列状态 (GB)', num: true,
         when: (rows) => rows.some((row) => num(getPath(row, 'capacity.persistent_state_bytes'))),
         get: (row) => bytesToGB(getPath(row, 'capacity.persistent_state_bytes')),
     },
     { label: '置信度', get: (row) => CONFIDENCE_TEXT[row.confidence] ?? row.confidence ?? '—' },
 ];
 
-/** 算子级分解表：按耗时降序，末列给占比条 */
+/** 算子级分解表：按耗时降序；PP 下比例是相对 makespan 的工作量比，不是 wall-clock 占比。 */
 function buildOperatorTable(titleText, operators, totalSeconds) {
     const details = document.createElement('details');
     details.className = 'acc acc-table';
@@ -404,7 +426,7 @@ function buildOperatorTable(titleText, operators, totalSeconds) {
     }
     if (totalSeconds) {
         const th = document.createElement('th');
-        th.textContent = '占比';
+        th.textContent = '工作量 / makespan';
         headRow.appendChild(th);
     }
     thead.appendChild(headRow);
@@ -532,6 +554,7 @@ function kvList(rows) {
 /* ---------------------------------------------------------------- 格式化 */
 
 function num(value) {
+    if (value == null || value === '') return null;
     const parsed = Number(value);
     return Number.isFinite(parsed) ? parsed : null;
 }

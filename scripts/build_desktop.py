@@ -39,7 +39,19 @@ def main() -> int:
         str(ROOT / "scripts" / "desktop_entry.py"),
     ]
     subprocess.run(command, check=True, cwd=ROOT)
-    print(f"桌面程序已生成：{DIST / 'TransformerModeling' / 'TransformerModeling.exe'}")
+    app = DIST / "TransformerModeling"
+    required = (
+        app / "TransformerModeling.exe",
+        app / "_internal" / "transformer_modeling" / "visual_app" / "static" / "index.html",
+        app / "_internal" / "transformer_modeling" / "visual_app" / "static" / "styles.css",
+        app / "_internal" / "transformer_modeling" / "visual_app" / "static" / "js" / "app.js",
+        app / "_internal" / "examples" / "single_chip_gqa.json",
+    )
+    missing = [str(path.relative_to(app)) for path in required if not path.is_file()]
+    if missing:
+        raise SystemExit(f"打包失败，缺少运行时资源: {', '.join(missing)}")
+    print(f"桌面程序已生成：{app / 'TransformerModeling.exe'}")
+    print("请分发整个 TransformerModeling 目录。目标机器需要同为 64 位 Windows 和 WebView2 Runtime。")
     return 0
 
 

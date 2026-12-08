@@ -32,8 +32,8 @@ STATIC_ROOT = PACKAGE_ROOT / "static"
 EXAMPLE_CONFIG = PROJECT_ROOT / "examples" / "single_chip_gqa.json"
 MAX_REQUEST_BYTES = 4_000_000
 
-# 相对fp16 dense峰值的占位倍率（按元素字节折算），只用于让预设开箱可算；
-# 真实评估时用户应在硬件面板填入datasheet或实测值。
+# 相对 FP16 dense 峰值的占位倍率，只用于未显式配置的预设精度。
+# 默认硬件档案已提供 B200 的各精度稠密峰值；自定义硬件应填 datasheet 峰值。
 _THROUGHPUT_SCALE = {
     "fp32": 0.5, "tf32": 0.5, "fp16": 1.0, "bf16": 1.0,
     "fp8": 2.0, "mxfp8": 2.0, "int8": 2.0, "int4": 4.0, "mxfp4": 4.0,
@@ -178,14 +178,11 @@ class FlowchartHandler(BaseHTTPRequestHandler):
         model = resolved.get("resolved_model", {})
         config["model"] = model
         weight = str(model.get("dtype", {}).get("weight", "fp16")).lower()
-        key = (
-            "mxfp4_mxfp8_ops_per_second" if weight == "mxfp4"
-            else f"{weight}_dense_ops_per_second"
-        )
+        key = f"{weight}_dense_ops_per_second"
         throughput = config["hardware"]["compute"]["throughput"]
         reference = float(throughput.get("fp16_dense_ops_per_second", 1e14))
         throughput.setdefault(key, reference * _THROUGHPUT_SCALE.get(weight, 1.0))
-        throughput["_说明"] = "非fp16精度的峰值为按元素字节折算的占位值，请改为实测或datasheet数值。"
+        throughput["_说明"] = "未显式配置的精度按 FP16 倍率补齐；自定义硬件应填写 datasheet 稠密峰值。"
         context = int(resolved.get("default_max_sequence_length") or 0)
         serving = config.get("serving", {})
         required = 2048 + 128 - 1
